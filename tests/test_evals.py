@@ -1,0 +1,302 @@
+"""The research eval: fixed tasks, a recorded web, and the numbers per run."""
+
+from __future__ import annotations
+
+import json
+import re
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from conftest import REF, FakeChunk, FakeClient, FakeUsage, text_chunk, tool_call_chunks
+from typer.testing import CliRunner
+
+from llm import evals, web
+from llm.cli import app
+from llm.evals import Check, Task
+from llm.evals.cassette import Cassette
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+# -- the suite ------------------------------------------------------------------
+
+
+def test_the_built_in_suite_loads() -> None:
+    tasks = evals.load_suite()
+    ids = [task.id for task in tasks]
+    assert len(ids) >= 6
+    assert len(set(ids)) == len(ids)
+    assert all(task.prompt for task in tasks)
+
+
+def test_every_pattern_in_the_suite_compiles() -> None:
+    for task in evals.load_suite():
+        for check in (*task.expect, *task.forbid):
+            for pattern in check.patterns:
+                re.compile(pattern)
+
+
+def test_a_suite_can_come_from_a_file(tmp_path: Path) -> None:
+    path = tmp_path / "mine.toml"
+    path.write_text(
+        '[[task]]\nid = "t"\nprompt = "p"\n[[task.expect]]\nname = "n"\nany = ["x"]\n',
+        encoding="utf-8",
+    )
+    (task,) = evals.load_suite(path)
+    assert task.expect == [Check("n", ["x"])]
+
+
+def test_a_bad_suite_says_what_is_wrong(tmp_path: Path) -> None:
+    path = tmp_path / "bad.toml"
+    path.write_text('[[task]]\nid = "t"\n', encoding="utf-8")
+    with pytest.raises(evals.SuiteError, match="prompt"):
+        evals.load_suite(path)
+
+
+# -- scoring --------------------------------------------------------------------
+
+TASK = Task(
+    id="t",
+    prompt="p",
+    expect=[Check("teapot", [r"\b418\b"]), Check("tea rfc", [r"RFC\s*7168"])],
+    forbid=[Check("wrong code", [r"\b419\b"])],
+)
+
+
+def test_coverage_counts_the_checks_an_answer_meets() -> None:
+    score = evals.score(TASK, "It's 418, I'm a teapot.")
+    assert score.met == ["teapot"]
+    assert score.missed == ["tea rfc"]
+    assert score.coverage == pytest.approx(0.5)
+
+
+def test_patterns_ignore_case() -> None:
+    assert evals.score(TASK, "see rfc 7168").met == ["tea rfc"]
+
+
+def test_forbidden_claims_are_flagged() -> None:
+    assert evals.score(TASK, "It's 419.").wrong == ["wrong code"]
+
+
+def test_a_task_without_checks_has_no_coverage() -> None:
+    assert evals.score(Task(id="t", prompt="p"), "anything").coverage is None
+
+
+# -- the recorded web -------------------------------------------------------------
+
+
+@pytest.fixture
+def live(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
+    """Fake network behind the cassette: records what reached it."""
+    seen: dict[str, list[str]] = {"read": [], "search": []}
+
+    def read(url: str) -> str:
+        seen["read"].append(url)
+        if "blocked" in url:
+            raise web.FetchError("blocked", url, status=403, detail="a bot check")
+        return f"page at {url}"
+
+    def search(query: str, *, count: int = 5) -> list[web.Result]:
+        seen["search"].append(query)
+        return [web.Result("A title", "https://a.com", "snippet")][:count]
+
+    monkeypatch.setattr(web, "live_read", read)
+    monkeypatch.setattr(web, "live_search", search)
+    return seen
+
+
+def test_a_recording_is_replayed_without_the_network(
+    tmp_path: Path, live: dict[str, list[str]]
+) -> None:
+    path = tmp_path / "t.json"
+    with Cassette(path, mode="record"):
+        web.read("https://a.com/menu")
+        web.search("via carota", count=3)
+    with Cassette(path, mode="offline"):
+        assert web.read("https://a.com/menu") == "page at https://a.com/menu"
+        assert web.search("Via  Carota", count=3)[0].title == "A title"
+    assert live["read"] == ["https://a.com/menu"]
+    assert live["search"] == ["via carota"]
+
+
+def test_errors_are_replayed_as_the_same_error(
+    tmp_path: Path, live: dict[str, list[str]]
+) -> None:
+    path = tmp_path / "t.json"
+    with Cassette(path, mode="record"), pytest.raises(web.FetchError):
+        web.read("https://blocked.com/")
+    with Cassette(path, mode="offline"), pytest.raises(web.FetchError) as info:
+        web.read("https://blocked.com/")
+    assert info.value.kind == "blocked"
+    assert info.value.status == 403
+    assert len(live["read"]) == 1
+
+
+def test_offline_runs_refuse_what_was_not_recorded(
+    tmp_path: Path, live: dict[str, list[str]]
+) -> None:
+    with (
+        Cassette(tmp_path / "t.json", mode="offline"),
+        pytest.raises(web.FetchError) as info,
+    ):
+        web.read("https://new.com/")
+    assert "not in the recording" in str(info.value)
+    assert live["read"] == []
+
+
+def test_the_default_mode_records_what_is_new(
+    tmp_path: Path, live: dict[str, list[str]]
+) -> None:
+    path = tmp_path / "t.json"
+    with Cassette(path, mode="record"):
+        web.read("https://a.com/")
+    with Cassette(path):
+        web.read("https://a.com/")
+        web.read("https://b.com/")
+    assert live["read"] == ["https://a.com/", "https://b.com/"]
+    recorded = json.loads(path.read_text(encoding="utf-8"))
+    assert set(recorded["read"]) == {"https://a.com", "https://b.com"}
+
+
+def test_the_network_is_back_after_the_recording(
+    tmp_path: Path, live: dict[str, list[str]]
+) -> None:
+    with Cassette(tmp_path / "t.json", mode="offline"):
+        pass
+    web.read("https://a.com/")
+    assert live["read"] == ["https://a.com/"]
+
+
+# -- running a task ---------------------------------------------------------------
+
+
+def _scripted(*rounds: list[Any]) -> Any:
+    """A fake client, typed loosely so it can stand in for the SDK's."""
+    return FakeClient(list(rounds))
+
+
+def test_a_run_reports_answer_score_and_activity(
+    tmp_path: Path, live: dict[str, list[str]]
+) -> None:
+    client = _scripted(
+        tool_call_chunks(
+            "fetch_url", '{"url": "https://www.rfc-editor.org/rfc/rfc2324"}'
+        ),
+        [
+            text_chunk("418 I'm a teapot; tea came in RFC 7168."),
+            FakeChunk(usage=FakeUsage(9, 4)),
+        ],
+    )
+    run = evals.run_task(
+        TASK,
+        REF,
+        client,
+        cassettes=tmp_path,
+        mode="record",
+    )
+    assert run.answer.startswith("418")
+    assert run.score.coverage == pytest.approx(1.0)
+    assert run.calls == 1
+    assert run.failed == 0
+    assert run.tokens == 13
+    assert run.answered
+    assert live["read"] == ["https://www.rfc-editor.org/rfc/rfc2324"]
+    assert (tmp_path / "t.json").exists()
+
+
+@pytest.mark.usefixtures("live")
+def test_a_run_counts_failures_and_notes(tmp_path: Path) -> None:
+    client = _scripted(
+        tool_call_chunks("fetch_url", '{"url": "https://blocked.com/"}'),
+        tool_call_chunks("record", '{"item": "Lilia", "status": "dead_end"}'),
+        [text_chunk("Could not check Lilia.")],
+    )
+    run = evals.run_task(
+        Task(id="r", prompt="p"),
+        REF,
+        client,
+        cassettes=tmp_path,
+        mode="record",
+    )
+    assert run.calls == 2
+    assert run.failed == 1
+    assert run.items == 1
+    assert run.finished_items == 1
+
+
+@pytest.mark.usefixtures("live")
+def test_a_run_that_ends_without_an_answer_says_so(tmp_path: Path) -> None:
+    client = _scripted(tool_call_chunks("web_search", '{"query": "x"}'))
+    run = evals.run_task(
+        Task(id="x", prompt="p"),
+        REF,
+        client,
+        cassettes=tmp_path,
+        mode="record",
+        budget=1,
+    )
+    assert not run.answered
+
+
+@pytest.mark.usefixtures("live")
+def test_a_model_error_is_recorded_not_raised(tmp_path: Path) -> None:
+    def create(**_kwargs: Any) -> Any:
+        raise RuntimeError("quota exceeded")
+
+    broken: Any = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    run = evals.run_task(TASK, REF, broken, cassettes=tmp_path)
+    assert "quota exceeded" in run.error
+    assert not run.answered
+
+
+# -- the command ------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("live")
+def test_the_command_runs_each_model_on_each_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    seen: list[tuple[str, str]] = []
+
+    def fake_run(task: Task, ref: Any, _client: Any, **_kwargs: Any) -> evals.Run:
+        seen.append((ref.spec, task.id))
+        return evals.Run(
+            task=task.id, model=ref.spec, answer="418", score=evals.score(task, "418")
+        )
+
+    monkeypatch.setattr(evals, "run_task", fake_run)
+    monkeypatch.setattr(
+        "llm.registry.Registry.open", lambda _self, spec, **_kw: (_ref(spec), None)
+    )
+    result = CliRunner().invoke(
+        app, ["eval", "-m", "fake/a", "-m", "fake/b", "--task", "teapot"]
+    )
+    assert result.exit_code == 0, result.output
+    assert seen == [("fake/a", "teapot"), ("fake/b", "teapot")]
+    saved = list((tmp_path / "llm" / "evals" / "runs").glob("*.json"))
+    assert len(saved) == 1
+    assert {r["model"] for r in json.loads(saved[0].read_text())["runs"]} == {
+        "fake/a",
+        "fake/b",
+    }
+
+
+def _ref(spec: str) -> Any:
+    from llm.registry import ModelRef
+
+    return ModelRef(REF.provider, spec.split("/", 1)[1])
+
+
+@pytest.mark.usefixtures("live")
+def test_a_fresh_recording_replaces_the_old_one(tmp_path: Path) -> None:
+    path = tmp_path / "t.json"
+    with Cassette(path, mode="record"):
+        web.read("https://a.com/")
+    with Cassette(path, mode="record"):
+        pass
+    assert json.loads(path.read_text(encoding="utf-8"))["read"] == {}

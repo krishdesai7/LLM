@@ -48,7 +48,7 @@ def test_web_true_attaches_toolbox_and_false_clears_it(
 ) -> None:
     session = build_session(fake_registry, _stored(Settings("fake/fake-1", web=True)))
     assert session.tools is not None
-    assert session.tools.names == ["web_search", "fetch_url", "find_in_page"]
+    assert session.tools.names == ["web_search", "fetch_url", "find_in_page", "record"]
     apply_settings(session, fake_registry, Settings("fake/fake-1", web=False))
     assert session.tools is None
 
@@ -94,3 +94,12 @@ def test_missing_key_raises_llm_error(
     monkeypatch.delenv("FAKE_API_KEY")
     with pytest.raises(LLMError):
         build_session(fake_registry, _stored(Settings("fake/fake-1")))
+
+
+def test_changing_other_settings_keeps_the_toolbox(fake_registry: Registry) -> None:
+    session = build_session(fake_registry, _stored(Settings("fake/fake-1", web=True)))
+    box = session.tools
+    apply_settings(
+        session, fake_registry, Settings("fake/fake-1", web=True, temperature=0.3)
+    )
+    assert session.tools is box

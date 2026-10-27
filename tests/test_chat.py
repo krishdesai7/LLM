@@ -299,3 +299,56 @@ def test_a_tool_loop_sends_the_rounds_reasoning_back(make_session: Any) -> None:
     second = calls_of(session)[1]["messages"]
     asked = next(m for m in second if m.get("tool_calls"))
     assert asked["reasoning_content"] == "search first"
+
+
+# -- research notes -------------------------------------------------------------
+
+
+def _recorded(args: dict, call_id: str = "r1") -> list[Message]:
+    call = ToolCall(call_id, "record", json.dumps(args))
+    return [
+        Message("assistant", "", tool_calls=[call]),
+        Message("tool", "Recorded.", tool_call_id=call_id),
+    ]
+
+
+def test_notes_ride_on_the_last_message_sent(make_session: Any) -> None:
+    session = make_session(tools=web_toolbox())
+    session.messages = [
+        Message("user", "go"),
+        *_recorded({"item": "Via Carota", "status": "done", "finding": "cacio e pepe"}),
+    ]
+    sent = session.payload()
+    assert sent[-1]["role"] == "tool"
+    assert sent[-1]["content"].startswith("Recorded.\n\n[Your research notes")
+    assert "Via Carota [done]" in sent[-1]["content"]
+    assert session.messages[-1].content == "Recorded."
+
+
+def test_notes_carry_into_the_next_question(make_session: Any) -> None:
+    session = make_session(tools=web_toolbox())
+    session.messages = [
+        Message("user", "go"),
+        *_recorded({"item": "Rubirosa"}),
+        Message("assistant", "Here's what I found."),
+        Message("user", "and vegan options?"),
+    ]
+    assert "Rubirosa [to do]" in session.payload()[-1]["content"]
+
+
+def test_without_notes_nothing_is_added(make_session: Any) -> None:
+    session = make_session(tools=web_toolbox())
+    session.messages = [Message("user", "go")]
+    assert session.payload()[-1]["content"] == "go"
+
+
+def test_without_the_record_tool_notes_are_not_shown(make_session: Any) -> None:
+    session = make_session()
+    session.messages = [Message("user", "go"), *_recorded({"item": "x"})]
+    assert "research notes" not in session.payload()[-1]["content"]
+
+
+def test_the_transcript_ends_with_the_notes(make_session: Any) -> None:
+    session = make_session(tools=web_toolbox())
+    session.messages = [Message("user", "go"), *_recorded({"item": "Via Carota"})]
+    assert session.transcript().rstrip().endswith("Still to do: Via Carota.]")

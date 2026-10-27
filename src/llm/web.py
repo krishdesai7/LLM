@@ -16,10 +16,11 @@ import operator
 import os
 import re
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FetchError",
+    "Network",
     "Pages",
     "Result",
     "SearchBackend",
@@ -39,8 +41,11 @@ __all__ = [
     "find_passages",
     "get_guarded",
     "host_of",
+    "live_read",
+    "live_search",
     "page_chars",
     "read",
+    "recorder",
     "search",
     "truncate",
     "window",
@@ -149,6 +154,7 @@ class FetchError(WebError):
         self.kind: FetchKind = kind
         self.url = url
         self.status = status
+        self.detail = detail
         self.retry_after = retry_after
         reasons = [f"HTTP {status}"] if status is not None else []
         reasons += [detail] if detail else []
@@ -239,8 +245,27 @@ def active_backend() -> SearchBackend:
     return next(b for b in BACKENDS if b.is_ready())
 
 
+class Network(Protocol):
+    """Something that answers in place of the network, like an eval's recording."""
+
+    def read(self, url: str) -> str: ...
+    def search(self, query: str, *, count: int) -> list[Result]: ...
+
+
+#: While set, every page read and search goes to this instead of the network
+#: (see :mod:`llm.evals.cassette`). ``None``, the default, is the real thing.
+recorder: Network | None = None
+
+
 def search(query: str, *, count: int = DEFAULT_RESULTS) -> list[Result]:
     """Run ``query`` against the active backend."""
+    if recorder is not None:
+        return recorder.search(query, count=count)
+    return live_search(query, count=count)
+
+
+def live_search(query: str, *, count: int = DEFAULT_RESULTS) -> list[Result]:
+    """:func:`search`, always against the network."""
     backend = active_backend()
     if not backend.is_ready():
         msg = f"{backend.label} is not configured ({backend.env_var} is unset)"
@@ -274,6 +299,13 @@ def read(url: str) -> str:
     Failures raise :class:`FetchError`, which says what went wrong and what
     to try instead.
     """
+    if recorder is not None:
+        return recorder.read(url)
+    return live_read(url)
+
+
+def live_read(url: str) -> str:
+    """:func:`read`, always from the network."""
     from . import reddit
 
     try:
@@ -317,17 +349,22 @@ class Pages:
 
     def __init__(self) -> None:
         self._texts: dict[str, tuple[float, str]] = {}
+        # Sub-agents read from their own threads. Not held while fetching, so
+        # two may fetch the same page at once; the second simply wins.
+        self._lock = threading.Lock()
 
     def text(self, url: str) -> str:
         key = url.strip().partition("#")[0].rstrip("/")
-        cached = self._texts.pop(key, None)
-        if cached is not None and _now() - cached[0] < PAGE_TTL:
-            self._texts[key] = cached
-            return cached[1]
+        with self._lock:
+            cached = self._texts.pop(key, None)
+            if cached is not None and _now() - cached[0] < PAGE_TTL:
+                self._texts[key] = cached
+                return cached[1]
         text = read(url)
-        self._texts[key] = (_now(), text)
-        while len(self._texts) > MAX_PAGES:
-            del self._texts[next(iter(self._texts))]
+        with self._lock:
+            self._texts[key] = (_now(), text)
+            while len(self._texts) > MAX_PAGES:
+                del self._texts[next(iter(self._texts))]
         return text
 
 

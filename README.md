@@ -84,8 +84,8 @@ tool fetch_url({"url": "https://github.com/astral-sh/uv/releases"})
 The latest release is …
 ```
 
-Three tools are offered: `web_search`, `fetch_url` and `find_in_page`.
-`/web` toggles them mid-conversation.
+Four tools are offered: `web_search`, `fetch_url`, `find_in_page` and
+`record`. `/web` toggles them mid-conversation.
 
 Long pages come a part at a time: 6,000 characters, or 25,000 for a Reddit
 thread, cut at a line break and ending with the offset to read on from.
@@ -95,7 +95,7 @@ first, so the model can jump to the part of a long menu or thread it needs.
 Each conversation keeps the pages it has read for an hour, so reading on or
 searching costs no new request.
 
-A turn may make up to 40 tool calls (`TOOL_BUDGET` in `src/llm/chat.py`),
+A turn may make up to 60 tool calls (`TOOL_BUDGET` in `src/llm/chat.py`),
 enough to follow a thread out to each place it names. As the budget runs low,
 tool results remind the model to wrap up; once it is spent, the model gets one
 more round with tools switched off, so the turn still ends in an answer.
@@ -140,8 +140,50 @@ Old tool results are shortened in what's sent to the model. Counting back from
 the newest, about 120,000 characters of tool output (`RECENT_TOOL_CHARS`) go
 whole; older results over 2,000 characters become a one-line stub naming the
 call. The saved history keeps everything. Making the same call again returns
-the full result from memory without a new request, and the preamble tells the
-model to keep brief notes as it goes so findings outlive the pages.
+the full result from memory without a new request.
+
+**Research notes** are how findings outlive the pages. With `record`, the model
+lists the items a question needs covering (every restaurant a thread names,
+say, several at once), then records what it finds about each, where, and
+whether the item is to do, in progress, done or a dead end. The notes are
+added to the end of every request, after the newest tool result, so they're
+in view on every round and in the final answer, and they carry over to
+follow-up questions:
+
+```
+[Your research notes, from your record calls: 4 items (1 to do, 1 in progress, 1 done, 1 dead end).
+- Via Carota [done]
+  - Cacio e pepe and the eggplant are vegetarian. (https://viacarota.com/menu)
+- Rubirosa [in progress]
+- L'Artusi [dead end]
+  - Own site and Yelp both block fetches; no menu found elsewhere.
+- Lilia [to do]
+Still to do: Rubirosa, Lilia.]
+```
+
+Nothing extra is stored: the notes are rebuilt from the `record` calls in the
+conversation, so they survive reopening a chat in the GUI, `/web` and
+`/model`, and `/clear` empties them. `/save` puts them at the end of the
+transcript. Past about 8,000 characters, finished items show only their
+latest finding.
+
+**Sub-agents.** For many independent items that each need several calls,
+the model can hand an item to `delegate(task, item?)`. Each delegated task
+runs as a sub-agent: a fresh session on the same model, with the same tools
+and an empty history, that researches the one task and replies with a short
+report ending in a status. The parent sees only the report, so its context
+grows by a paragraph per item rather than by every page each item took.
+
+- Delegations in one reply run at the same time, four at once at most, and
+  their tool calls show up prefixed with the item (`[Via Carota] fetch_url(…)`).
+- Sub-agents share the parent's page cache and its memory of failed calls and
+  blocking sites, and can't delegate further.
+- With `item` named, the report's status and summary go straight into the
+  notes.
+- A turn may start 8 sub-agents (`max_delegates` on `ChatSession`; 0 turns
+  delegating off), each with 20 tool calls (`delegate_budget`). Their tokens
+  and the harness counts are added to the turn's.
+- Stopping a turn tells running sub-agents to stop at their next step.
 
 **Search backends** follow the same one-env-var pattern as providers; the
 first configured one wins, and there's a keyless fallback so it works out of the box.
@@ -216,6 +258,40 @@ within the current turn's tool calls. Everything else gets none. The rules are
 
 Note that some providers also do search _their_ side (`web_search_options` on OpenAI, sonar models on Perplexity, `:online` on OpenRouter). That's a different mechanism, spelled differently by each one. This client-side loop works identically everywhere instead.
 
+## Evals
+
+`llm eval` runs a suite of research tasks on each model you name and reports
+how each run went, so models (and harness changes) can be compared on
+numbers rather than impressions:
+
+```shell
+uv run llm eval -m kimi-k3 -m openrouter/qwen/… -m openrouter/nvidia/…
+uv run llm eval -m kimi-k3 --task teapot --runs 3
+uv run llm eval -m kimi-k3 --no-delegate         # the same, without sub-agents
+uv run llm eval my-suite.toml -m kimi-k3         # your own tasks
+```
+
+The built-in suite (`src/llm/evals/research.toml`) checks settled facts that
+take real agentic work to collect: fanning out over several sources, reading
+long pages, chasing one fact across two documents. Each check is a list of
+regular expressions, any of which in the final answer counts; `forbid` checks
+flag wrong claims. One task, the r/FoodNYC fan-out this harness was built
+for, has no checks, since its right answer changes. It's judged on how the
+run went, and on reading its answer.
+
+**The web is recorded.** Every page and search goes through a per-task
+recording under `~/.local/state/llm/evals/cassettes/`. The first run of a task
+records what it reads; later runs replay what's there and record anything
+new. So models visiting the same pages see the same thing, blocks and errors
+included, while one that explores further still can. `--offline` uses only
+the recording, and `--record` starts it afresh.
+
+For each run you get coverage (the share of checks met), wrong claims, tool
+calls made and failed, how often the harness had to step in, sub-agents,
+items in the notes (finished/total), tokens and time, plus a total per model.
+Everything, answers and transcripts included, is saved as JSON under
+`~/.local/state/llm/evals/runs/`.
+
 ## Commands
 
 ```shell
@@ -228,6 +304,7 @@ uv run llm chat -mgpt-5 -s "answer in one sentence" -t0.2
 uv run llm ask "explain b-trees" -mdeepseek-chat
 cat main.py | uv run llm ask "review this" -mclaude-sonnet-5
 uv run llm ask --markdown "compare X and Y"   # render markdown
+uv run llm eval -m kimi-k3                     # run the research eval
 
 ```
 

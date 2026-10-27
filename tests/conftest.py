@@ -130,10 +130,15 @@ def text_chunk(text: str) -> FakeChunk:
 
 
 def tool_call_chunks(
-    name: str, arguments: str, call_id: str = "call_1"
+    name: str, arguments: str, call_id: str = "call_1", index: int = 0
 ) -> list[FakeChunk]:
-    """A tool call split across chunks, the way providers really stream it."""
-    head = FakeToolCallFragment(index=0, id=call_id, function=FakeFunction(name=name))
+    """A tool call split across chunks, the way providers really stream it.
+
+    ``index`` places it among several calls in one reply.
+    """
+    head = FakeToolCallFragment(
+        index=index, id=call_id, function=FakeFunction(name=name)
+    )
     chunks = [FakeChunk([FakeChoice(FakeDelta(tool_calls=[head]))])]
     chunks += [
         FakeChunk(
@@ -142,7 +147,7 @@ def tool_call_chunks(
                     FakeDelta(
                         tool_calls=[
                             FakeToolCallFragment(
-                                index=0, function=FakeFunction(arguments=piece)
+                                index=index, function=FakeFunction(arguments=piece)
                             )
                         ]
                     )

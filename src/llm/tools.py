@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import difflib
 import json
+import threading
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
-from . import repair, web
+from . import ledger, repair, web
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -34,8 +35,10 @@ if TYPE_CHECKING:
 __all__ = [
     "Tool",
     "ToolBox",
+    "ToolInputError",
     "fetch_url_tool",
     "find_in_page_tool",
+    "record_tool",
     "web_toolbox",
 ]
 
@@ -45,6 +48,10 @@ HOST_BLOCK_LIMIT: Final[int] = 2
 MAX_TRIES: Final[int] = 2
 #: Failed calls in a row before the model is told to change approach.
 STALL_AFTER: Final[int] = 3
+
+
+class ToolInputError(Exception):
+    """A tool was called with arguments it can't use; the message says why."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,11 +83,10 @@ class Tool:
             lines.append(f'  "{name}" ({flags}){about}')
         if len(lines) == 1:
             lines = [f"{self.name} takes an empty JSON object, {{}}."]
-        example = {
-            name: _example(name, properties[name].get("type"))
-            for name in properties
-            if name in required
-        }
+        shown = [name for name in properties if name in required] or list(properties)[
+            :1
+        ]
+        example = {name: _example(name, properties[name].get("type")) for name in shown}
         lines.append(f"Example: {json.dumps(example)}")
         return "\n".join(lines)
 
@@ -126,17 +132,39 @@ class _Attempt:
         )
 
 
+@dataclass(slots=True)
+class _Memory:
+    """What a box has tried, shared with the boxes of its sub-agents."""
+
+    seen: dict[str, _Attempt] = field(default_factory=dict)
+    blocks: dict[str, list[int]] = field(default_factory=dict)
+    count: int = 0
+    #: sub-agents call from their own threads
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def clear(self) -> None:
+        with self.lock:
+            self.seen.clear()
+            self.blocks.clear()
+            self.count = 0
+
+
 class ToolBox:
     """The set of tools offered on a request, and the dispatcher for them."""
 
-    def __init__(self, tools: Iterable[Tool] = ()) -> None:
+    def __init__(
+        self, tools: Iterable[Tool] = (), *, memory: _Memory | None = None
+    ) -> None:
         self._tools = {tool.name: tool for tool in tools}
-        self._seen: dict[str, _Attempt] = {}
-        self._blocks: dict[str, list[int]] = {}
+        self._memory = memory or _Memory()
         self._failures: list[str] = []
-        self._count = 0
         #: what the box did to keep the model on track, this turn
         self.events: Counter[str] = Counter()
+
+    def child(self) -> ToolBox:
+        """A box for a sub-agent: the same tools, and the same memory of what
+        failed and which sites block, but its own counts."""
+        return ToolBox(self._tools.values(), memory=self._memory)
 
     def __bool__(self) -> bool:
         return bool(self._tools)
@@ -158,9 +186,7 @@ class ToolBox:
 
     def reset(self) -> None:
         """Forget earlier calls, as when the conversation is cleared."""
-        self._seen.clear()
-        self._blocks.clear()
-        self._count = 0
+        self._memory.clear()
         self.start_turn()
 
     def start_turn(self) -> None:
@@ -170,15 +196,16 @@ class ToolBox:
 
     def call(self, name: str, arguments: str) -> str:
         """Run a requested tool. Never raises: failures come back as text."""
-        self._count += 1
-        output = self._dispatch(name, arguments)
+        memory = self._memory
+        with memory.lock:
+            memory.count += 1
+            number = memory.count
+        output = self._dispatch(name, arguments, number)
         if not output.startswith("Error:"):
             self._failures.clear()
             return output
         reason = _compact(output.removeprefix("Error:").split("\n", 1)[0], 100)
-        self._failures.append(
-            f"#{self._count} {name}({_compact(arguments, 60)}): {reason}"
-        )
+        self._failures.append(f"#{number} {name}({_compact(arguments, 60)}): {reason}")
         if len(self._failures) % STALL_AFTER:
             return output
         self.events["stalled"] += 1
@@ -192,7 +219,7 @@ class ToolBox:
             "what's left.]"
         )
 
-    def _dispatch(self, name: str, arguments: str) -> str:
+    def _dispatch(self, name: str, arguments: str, number: int) -> str:
         known = repair.canonical_name(name, self._tools)
         if known is None:
             return self._unknown(name)
@@ -208,13 +235,15 @@ class ToolBox:
         if repaired:
             self.events["repaired"] += 1
         key = _call_key(known, kwargs)
-        earlier = self._seen.get(key)
+        url = kwargs.get("url")
+        host = web.host_of(url) if isinstance(url, str) else None
+        with self._memory.lock:
+            earlier = self._memory.seen.get(key)
+            blocks = list(self._memory.blocks.get(host, [])) if host else []
         if earlier is not None and not earlier.may_retry:
             self.events["refused"] += 1
             return earlier.repeat()
-        url = kwargs.get("url")
-        host = web.host_of(url) if isinstance(url, str) else None
-        if host and len(blocks := self._blocks.get(host, [])) >= HOST_BLOCK_LIMIT:
+        if len(blocks) >= HOST_BLOCK_LIMIT:
             self.events["refused"] += 1
             numbers = ", ".join(f"#{n}" for n in blocks)
             return (
@@ -222,15 +251,17 @@ class ToolBox:
                 "block this one too. Get this information from a different site."
             )
         output, error = _run(tool, kwargs)
-        self._seen[key] = _Attempt(
-            number=self._count,
+        attempt = _Attempt(
+            number=number,
             output=output,
             failed=output.startswith("Error:"),
             retryable=isinstance(error, web.FetchError) and error.retryable,
             tries=earlier.tries + 1 if earlier else 1,
         )
-        if host and isinstance(error, web.FetchError) and error.kind == "blocked":
-            self._blocks.setdefault(host, []).append(self._count)
+        with self._memory.lock:
+            self._memory.seen[key] = attempt
+            if host and isinstance(error, web.FetchError) and error.kind == "blocked":
+                self._memory.blocks.setdefault(host, []).append(number)
         return output
 
     def _unknown(self, name: str) -> str:
@@ -249,6 +280,8 @@ def _run(tool: Tool, kwargs: dict[str, Any]) -> tuple[str, Exception | None]:
         return tool.run(**kwargs), None
     except TypeError as exc:
         return f"Error: wrong arguments for {tool.name} ({exc}).\n{tool.usage()}", exc
+    except ToolInputError as exc:
+        return f"Error: {exc}.\n{tool.usage()}", exc
     except web.WebError as exc:
         return f"Error: {exc}", exc
     # ruff: ignore[blind-except] - a tool must never kill the turn
@@ -382,14 +415,84 @@ def find_in_page_tool(pages: web.Pages) -> Tool:
     )
 
 
+def record_tool() -> Tool:
+    """``record``, for research notes; :mod:`llm.ledger` rebuilds them from history."""
+
+    def run(
+        item: str | None = None,
+        items: list[str] | None = None,
+        status: str | None = None,
+        finding: str | None = None,
+        source: str | None = None,
+    ) -> str:
+        args = {
+            "item": item,
+            "items": items,
+            "status": status,
+            "finding": finding,
+            "source": source,
+        }
+        try:
+            # Checked against an empty ledger: the real one is rebuilt from
+            # history, this call included once it has succeeded.
+            return ledger.Ledger().apply(args)
+        except ValueError as exc:
+            raise ToolInputError(str(exc)) from exc
+
+    return Tool(
+        name=ledger.RECORD,
+        description=(
+            "Keep notes on a question with many parts. Record each item you "
+            "need to cover (a restaurant, a product, a claim to check) when you "
+            "identify it, then record what you find about it, where, and how "
+            "far along it is. Your notes are shown back to you after every "
+            "tool result, so nothing you record is lost as older results are "
+            "shortened. Recording an item again updates it."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "item": {
+                    "type": "string",
+                    "description": (
+                        "What this note is about, named the same way each time, "
+                        "e.g. 'Via Carota'."
+                    ),
+                },
+                "items": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Several new items to add at once, as to do.",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": list(ledger.STATUSES),
+                    "description": "Where the item stands; new items start as todo.",
+                },
+                "finding": {
+                    "type": "string",
+                    "description": "What you found about it, in a sentence or two.",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Where you found it, usually a URL.",
+                },
+            },
+        },
+        run=run,
+    )
+
+
 def web_toolbox() -> ToolBox:
-    """The default toolbox: search, plus reading and searching pages.
+    """The default toolbox: search, reading and searching pages, and notes.
 
     Each box has its own page cache, so one conversation's pages are reused
     by it alone.
     """
     pages = web.Pages()
-    return ToolBox((WEB_SEARCH, fetch_url_tool(pages), find_in_page_tool(pages)))
+    return ToolBox(
+        (WEB_SEARCH, fetch_url_tool(pages), find_in_page_tool(pages), record_tool())
+    )
 
 
 def _compact(text: str, limit: int) -> str:

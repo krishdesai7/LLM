@@ -1,0 +1,181 @@
+# The built-in research suite for `llm eval`.
+#
+# Each [[task]] has a prompt and checks on the final answer. A check passes
+# when any of its `any` patterns (Python regular expressions, case ignored)
+# appears in the answer; `forbid` checks flag claims that would be wrong. The
+# facts checked here are settled ones, so the suite stays valid as the web
+# changes; the tasks are chosen for the agentic work they take (fanning out,
+# reading long pages, chasing a fact across sources, pivoting when a site
+# says no) rather than for how hard the facts are.
+#
+# A task without checks is scored on behaviour only: calls, failures, the
+# items in the model's notes and how many it finished. Use those for
+# questions whose answer can't be pinned down in advance, like the last one.
+#
+# Patterns are in single-quoted TOML strings, so backslashes need no escaping.
+
+[[task]]
+id = "python-releases"
+prompt = """
+For Python 3.12, 3.13 and 3.14, find the date each was first released (the
+x.y.0 release) and one headline feature of each, from the official What's New
+documentation. Cite your sources.
+"""
+
+  [[task.expect]]
+  name = "3.12.0 date"
+  any = ['October\s+2,?\s+2023', '2023-10-02', '2\s+October\s+2023']
+
+  [[task.expect]]
+  name = "3.13.0 date"
+  any = ['October\s+7,?\s+2024', '2024-10-07', '7\s+October\s+2024']
+
+  [[task.expect]]
+  name = "3.14.0 date"
+  any = ['October\s+7,?\s+2025', '2025-10-07', '7\s+October\s+2025']
+
+  [[task.expect]]
+  name = "a 3.12 feature"
+  any = ['PEP\s*701', 'PEP\s*695', 'PEP\s*684', 'type parameter', 'f-string']
+
+  [[task.expect]]
+  name = "a 3.13 feature"
+  any = ['free[- ]thread', 'PEP\s*703', '\bJIT\b', 'PEP\s*744', 'interactive interpreter', 'new REPL']
+
+  [[task.expect]]
+  name = "a 3.14 feature"
+  any = ['template string', 't-string', 'PEP\s*750', 'PEP\s*649', 'PEP\s*779', 'PEP\s*734', 'PEP\s*784', 'deferred (evaluation of )?annotations']
+
+[[task]]
+id = "package-licenses"
+prompt = """
+Find the license of each of these Python packages: httpx, rich, typer,
+prompt-toolkit and questionary. Then say which of them are not under the MIT
+license.
+"""
+
+  [[task.expect]]
+  name = "httpx is BSD"
+  any = ['httpx[^\n]{0,80}BSD']
+
+  [[task.expect]]
+  name = "prompt-toolkit is BSD"
+  any = ['prompt[-_ ]toolkit[^\n]{0,80}BSD']
+
+  [[task.expect]]
+  name = "rich is MIT"
+  any = ['\brich\b[^\n]{0,60}\bMIT\b']
+
+  [[task.expect]]
+  name = "typer is MIT"
+  any = ['typer[^\n]{0,60}\bMIT\b']
+
+  [[task.expect]]
+  name = "questionary is MIT"
+  any = ['questionary[^\n]{0,60}\bMIT\b']
+
+[[task]]
+id = "teapot"
+prompt = """
+Which HTTP status code does RFC 2324 define for a teapot asked to brew coffee,
+what reason phrase goes with it, and which later RFC extended the protocol to
+tea? Check the RFCs themselves.
+"""
+
+  [[task.expect]]
+  name = "the code"
+  any = ['\b418\b']
+
+  [[task.expect]]
+  name = "the reason phrase"
+  any = ["I['’]?m a teapot"]
+
+  [[task.expect]]
+  name = "the tea RFC"
+  any = ['RFC\s*7168']
+
+[[task]]
+id = "walrus"
+prompt = """
+Which PEP introduced Python's assignment expressions (the walrus operator),
+who were its authors, and in which Python version did it land?
+"""
+
+  [[task.expect]]
+  name = "the PEP"
+  any = ['PEP\s*572']
+
+  [[task.expect]]
+  name = "Chris Angelico"
+  any = ['Chris(topher)?\s+Angelico']
+
+  [[task.expect]]
+  name = "Tim Peters"
+  any = ['Tim\s+Peters']
+
+  [[task.expect]]
+  name = "Guido van Rossum"
+  any = ['Guido\s+van\s+Rossum']
+
+  [[task.expect]]
+  name = "the version"
+  any = ['(Python\s*)?3\.8\b']
+
+[[task]]
+id = "re-flags"
+prompt = """
+In the Python re module's documentation, which flag lets you write verbose
+patterns with whitespace and comments, and which flag makes '.' match any
+character including a newline? Give each flag's full name, its short name, and
+its inline letter.
+"""
+
+  [[task.expect]]
+  name = "VERBOSE"
+  any = ['re\.VERBOSE', '\bVERBOSE\b']
+
+  [[task.expect]]
+  name = "verbose's inline letter"
+  any = ['\(\?x\)', 're\.X\b']
+
+  [[task.expect]]
+  name = "DOTALL"
+  any = ['re\.DOTALL', '\bDOTALL\b']
+
+  [[task.expect]]
+  name = "DOTALL's inline letter"
+  any = ['\(\?s\)', 're\.S\b']
+
+[[task]]
+id = "database-licenses"
+prompt = """
+What license does each of these databases use, according to its own official
+website: SQLite, PostgreSQL and DuckDB? Name each license and link the page
+you got it from.
+"""
+
+  [[task.expect]]
+  name = "SQLite is public domain"
+  any = ['public[- ]domain']
+
+  [[task.expect]]
+  name = "PostgreSQL's own license"
+  any = ['PostgreSQL\s+Licen[sc]e']
+
+  [[task.expect]]
+  name = "DuckDB is MIT"
+  any = ['DuckDB[^\n]{0,80}\bMIT\b']
+
+[[task]]
+id = "nyc-italian-vegetarian"
+notes = """
+No checks: menus change and threads differ, so this one is judged on how the
+run went (calls, failures, items noted and finished) and by reading the answer
+in the results file. It is the fan-out this harness is built for.
+"""
+prompt = """
+Find a recent r/FoodNYC thread asking for Italian restaurant recommendations
+in Manhattan. For the restaurants recommended in its most upvoted comments,
+find each one's current menu and list its vegetarian mains (pastas included),
+with the source for each. Say which restaurants you couldn't check, and why.
+"""

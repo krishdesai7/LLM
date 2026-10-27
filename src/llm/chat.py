@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import TYPE_CHECKING, Literal, cast
 
-from . import repair
+from . import delegate, ledger, repair
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -39,7 +39,7 @@ DeltaKind: type[DeltaKind] = Literal[
 #: Tool calls one turn may make. Research fans out (a thread, then each place
 #: it names, then a fallback source for each), so this is generous; it is a
 #: ceiling so a confused model cannot loop away your tokens forever.
-TOOL_BUDGET: Final[int] = 40
+TOOL_BUDGET: Final[int] = 60
 
 #: From this many calls left, tool results remind the model to wrap up.
 BUDGET_WARNING: Final[int] = 5
@@ -51,9 +51,9 @@ REMIND_EVERY: Final[int] = 8
 
 REMINDER: Final[LiteralString] = (
     "[Reminder: make tool calls through the tool-calling interface, never as "
-    "text in your reply. Keep a line of notes on what you have found and what "
-    "is still open. When a call fails, follow its advice instead of retrying "
-    "variations; when every route to something fails, note the dead end and "
+    "text in your reply. Record what you find, and each item's status, with "
+    "record. When a call fails, follow its advice instead of retrying "
+    "variations; when every route to something fails, record the dead end and "
     "move on.]"
 )
 
@@ -77,8 +77,9 @@ PREAMBLE: Final[LiteralString] = (
 
 #: Appended to the preamble while the web tools are on.
 WEB_PREAMBLE: Final[LiteralString] = (
-    "You have web_search and fetch_url tools that see the live web as of "
-    "today. Dates in their results that are later than your training data "
+    "You have web_search, fetch_url and find_in_page tools that see the "
+    "live web as of today, and a record tool for notes. "
+    "Dates in their results that are later than your training data "
     "are real, not errors: trust them over your own sense of the present. Use "
     "the tools for anything recent or that you would otherwise be guessing "
     "at, and skip them for stable facts.\n\n"
@@ -89,25 +90,28 @@ WEB_PREAMBLE: Final[LiteralString] = (
     "site and its reviews) needs many calls: you can make up to {budget} per "
     "turn, several at once when they don't depend on each other. For that "
     "kind of question:\n"
-    "- First work out what needs covering, then go through it.\n"
+    "- First work out what needs covering and record the items (record "
+    "takes several at once), then go through them.\n"
     "- Make tool calls only through the tool-calling interface. A call "
     "written out as text in your reply does not run.\n"
-    "- Keep notes as you go: alongside your tool calls, write a line or two "
-    "on what the last results told you and what is still open. Older tool "
-    "results are shortened as newer ones arrive, so your notes are how "
-    "findings survive. Calling a tool again with the same arguments brings a "
-    "shortened result back in full, without a new request.\n"
+    "- Record what you find as you go: what a source told you about an item, "
+    "where, and how far along the item is. Your notes are shown back to you "
+    "after every tool result. Older tool results are shortened as newer ones "
+    "arrive, so recorded notes are how findings survive; calling a tool again "
+    "with the same arguments brings a shortened result back in full, without "
+    "a new request.\n"
     "- Long pages come a part at a time. Read on with fetch_url's offset, "
     "or use find_in_page to go straight to what you need (on a menu, say, "
     "'vegetarian').\n"
     "- When a call fails, read why. The error says whether retrying can help; "
     "if it can't, get the information another way (a different site, a "
     "search, a listing or review page) rather than repeating the call. Not "
-    "every lead pans out: note the dead end and move on.\n"
+    "every lead pans out: record the dead end and move on.\n"
     "- Weigh what you read: a highly upvoted comment counts for more than a "
     "lone one, and a primary source beats a second-hand account of it.\n\n"
-    "Cite the URLs you relied on, and say when they are old enough that the "
-    "answer may have changed since. Say plainly what you could not verify."
+    "Answer from your notes. Cite the URLs you relied on, and say when they "
+    "are old enough that the answer may have changed since. Say plainly what "
+    "you could not verify or did not get to."
 )
 
 #: Tool results this many characters long or shorter are always sent whole.
@@ -229,8 +233,15 @@ class ChatSession:
     params: dict[str, Any] = field(default_factory=dict)
     tools: ToolBox | None = None
     tool_budget: int = TOOL_BUDGET
+    #: Sub-agents a turn may start with ``delegate``; 0 turns delegating off
+    max_delegates: int = delegate.MAX_DELEGATES
+    #: Tool calls each sub-agent may make
+    delegate_budget: int = delegate.DELEGATE_BUDGET
+    #: Sub-agents started so far this turn
+    delegates_used: int = 0
     last_usage: Usage | None = None
-    #: What the harness did to keep the model on track last turn, by kind
+    #: What the harness did last turn, by kind: tool calls made and failed,
+    #: and each way it stepped in to keep the model on track
     last_events: Counter[str] = field(default_factory=Counter)
 
     @property
@@ -249,6 +260,16 @@ class ChatSession:
         if self.tools is not None:
             self.tools.reset()
 
+    @property
+    def delegating(self) -> bool:
+        """Whether ``delegate`` is offered: with tools, and sub-agents allowed."""
+        return bool(self.tools) and self.max_delegates > 0
+
+    def tool_names(self) -> list[str]:
+        """Every tool the model is offered, ``delegate`` included."""
+        names = self.tools.names if self.tools else []
+        return [*names, delegate.DELEGATE.name] if self.delegating else names
+
     def system_prompt(self) -> str:
         """The preamble, plus the user's own system prompt if one is set.
 
@@ -257,6 +278,8 @@ class ChatSession:
         parts: list[str] = [PREAMBLE.format(today=_long_date(day=_today()))]
         if self.tools:
             parts.append(WEB_PREAMBLE.format(budget=self.tool_budget))
+        if self.delegating:
+            parts.append(delegate.GUIDANCE.format(max=self.max_delegates))
         if self.system:
             parts.append(self.system)
         return "\n\n".join(parts)
@@ -271,6 +294,9 @@ class ChatSession:
         """
         head = Message(role="system", content=self.system_prompt())
         sent = _shortened([*self.messages, *extra], keep=RECENT_TOOL_CHARS)
+        if (notes := self.notes()) and sent:
+            # At the end, where the model is looking; never stored in history.
+            sent[-1] = replace(sent[-1], content=f"{sent[-1].content}\n\n{notes}")
         replay = self.ref.reasoning_replay
         turn = next(
             (
@@ -309,12 +335,13 @@ class ChatSession:
         self.messages.append(Message(role="user", content=prompt))
         self.last_usage = None
         self.last_events = Counter()
+        self.delegates_used = 0
         if self.tools is not None:
             self.tools.start_turn()
         yield from self._turn()
         if self.tools is not None:
             self.last_events.update(self.tools.events)
-        if self.last_events:
+        if any(self.last_events[key] for key in _EVENTS):
             yield Delta(kind="notice", text=_summary(self.last_events))
 
     def _turn(self) -> Generator[Delta]:
@@ -334,7 +361,7 @@ class ChatSession:
                         f"call{'s' if len(calls) > 1 else ''} written as text",
                     )
                 elif not corrected and repair.looks_like_call(
-                    self.messages[-1].content, self.tools.names
+                    self.messages[-1].content, self.tool_names()
                 ):
                     corrected = True
                     self.last_events["corrected"] += 1
@@ -372,7 +399,7 @@ class ChatSession:
         message = self.messages[-1]
         if self.tools is None:
             return False
-        found = repair.recover_calls(message.content, self.tools.names)
+        found = repair.recover_calls(message.content, self.tool_names())
         if found is None:
             return False
         base = len(self.messages)
@@ -437,7 +464,10 @@ class ChatSession:
     ) -> Stream[ChatCompletionChunk]:
         options: dict[str, Any] = {}
         if self.tools:
-            options["tools"] = self.tools.schemas()
+            schemas = self.tools.schemas()
+            if self.delegating:
+                schemas.append(delegate.DELEGATE.schema())
+            options["tools"] = schemas
             options["tool_choice"] = "none" if final else "auto"
         return self.client.chat.completions.create(
             model=self.model_id,
@@ -461,20 +491,27 @@ class ChatSession:
         """Run as many of ``calls`` as ``budget`` allows.
 
         Every call gets an answer, since the API rejects unanswered ones;
-        those past the budget are answered without running.
+        those past the budget are answered without running. Delegated tasks
+        run after the rest, all at once, each answered as it finishes. Each
+        answer is in history before its ``tool_result`` is yielded, so a
+        caller saving on that event saves it.
         """
+        handed: list[ToolCall] = []
         for index, call in enumerate(calls):
             yield Delta(kind="tool_call", text=call.summary())
+            if index < budget and self.delegating and delegate.is_delegate(call):
+                handed.append(call)
+                continue
             if index >= budget:
                 output = "Error: not run, because this turn's tool budget is used up."
             elif self.tools is None:
                 output = f"Error: {call.name} is not available"
             else:
                 output = self.tools.call(call.name, call.arguments)
-            self.messages.append(
-                Message(role="tool", content=output, tool_call_id=call.id)
-            )
+            self._answer(call, output)
             yield Delta(kind="tool_result", text=_preview(output))
+        if handed:
+            yield from delegate.run_all(self, handed, self._answer)
         left = max(0, budget - len(calls))
         made = self.tool_budget - budget
         ran = min(len(calls), budget)
@@ -485,6 +522,12 @@ class ChatSession:
             notes.append(self._budget_note(left))
         if notes:
             self.messages[-1].content += "\n\n" + "\n\n".join(notes)
+
+    def _answer(self, call: ToolCall, output: str) -> None:
+        """Put a call's result into history, and count it."""
+        self.last_events["calls"] += 1
+        self.last_events["failed"] += output.startswith("Error:")
+        self.messages.append(Message(role="tool", content=output, tool_call_id=call.id))
 
     def _budget_note(self, left: int) -> str:
         if left > 0:
@@ -498,6 +541,15 @@ class ChatSession:
             "and say plainly what you could not verify or did not get to.]"
         )
 
+    def notes(self) -> str:
+        """The research notes the model has recorded, rendered; empty if none.
+
+        Shown only while the ``record`` tool is offered.
+        """
+        if not self.tools or ledger.RECORD not in self.tools:
+            return ""
+        return ledger.Ledger.from_messages(self.messages).render()
+
     def transcript(self) -> str:
         """The conversation as markdown, for ``/save``."""
         lines: list[str] = [f"# {self.ref.spec}", ""]
@@ -510,6 +562,8 @@ class ChatSession:
             if message.content:
                 lines += [message.content]
             lines += [""]
+        if notes := self.notes():
+            lines += ["## notes", "", notes, ""]
         return "\n".join(lines)
 
 
@@ -644,6 +698,7 @@ _EVENTS: Final[dict[str, tuple[str, str]]] = {
     "repaired": ("malformed call repaired", "malformed calls repaired"),
     "refused": ("repeated call not run", "repeated calls not run"),
     "stalled": ("no-progress warning", "no-progress warnings"),
+    "delegated": ("sub-agent run", "sub-agent runs"),
 }
 
 

@@ -19,6 +19,7 @@ import shutil
 
 # ruff: ignore[suspicious-subprocess-import] - only to start a local Redlib
 import subprocess
+import threading
 import time
 
 # ruff: ignore[suspicious-xml-etree-import] - ElementTree never resolves external
@@ -47,6 +48,7 @@ _SITE = "https://www.reddit.com"
 _LOCAL_HOSTS = {"127.0.0.1": "127.0.0.1", "localhost": "127.0.0.1", "::1": "::1"}
 #: The Redlib this session started, if any; stopped when the session exits.
 _launched: list[subprocess.Popen[bytes]] = []
+_start_lock = threading.Lock()
 
 
 def handles(url: str) -> bool:
@@ -140,6 +142,14 @@ def _start_redlib(base: str) -> bool:
     This also covers a Redlib that another chat started and took with it on
     exit. One we started ourselves that has stopped answering is left alone.
     """
+    # Sub-agents may hit their first Reddit link at the same moment.
+    with _start_lock:
+        return _start_locked(base)
+
+
+def _start_locked(base: str) -> bool:
+    if _answering(base, timeout=1.0):  # another thread got there first
+        return True
     command = _launch_command(base)
     if command is None or any(proc.poll() is None for proc in _launched):
         return False

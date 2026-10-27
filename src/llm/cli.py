@@ -268,6 +268,94 @@ def fetch(
         _die(exc)
 
 
+@app.command(name="eval")
+def eval_(
+    models: Annotated[
+        list[str],
+        typer.Option("--model", "-m", help="A model to evaluate (repeat for more)."),
+    ],
+    suite: Annotated[
+        str | None,
+        typer.Argument(help="A suite file. Default: the built-in research suite."),
+    ] = None,
+    only: Annotated[
+        list[str] | None,
+        typer.Option("--task", help="Run only this task (repeat for more)."),
+    ] = None,
+    runs: Annotated[int, typer.Option("--runs", min=1, help="Runs per task.")] = 1,
+    offline: Annotated[
+        bool, typer.Option("--offline", help="Use only recorded pages and searches.")
+    ] = False,
+    record: Annotated[
+        bool, typer.Option("--record", help="Record every page and search afresh.")
+    ] = False,
+    no_delegate: Annotated[
+        bool, typer.Option("--no-delegate", help="Run without sub-agents.")
+    ] = False,
+    budget: Annotated[
+        int | None, typer.Option("--budget", help="Tool calls per task.")
+    ] = None,
+) -> None:
+    """Run research tasks on each model and compare how they went.
+
+    The web is recorded per task, so every model reads the same pages; the
+    first run of a task records them. Results, answers and transcripts
+    included, are saved as JSON.
+    """
+    from pathlib import Path
+
+    from . import evals
+
+    if offline and record:
+        raise typer.BadParameter("--offline and --record don't mix")
+    mode: evals.Mode = "offline" if offline else "record" if record else "auto"
+    path = Path(suite).expanduser() if suite else evals.SUITE
+    try:
+        tasks = evals.load_suite(path)
+    except LLMError as exc:
+        _die(exc)
+    if only:
+        unknown = sorted(set(only) - {task.id for task in tasks})
+        if unknown:
+            known = ", ".join(task.id for task in tasks)
+            raise typer.BadParameter(
+                f"no task {', '.join(unknown)}; the suite has {known}"
+            )
+        tasks = [task for task in tasks if task.id in only]
+    registry = Registry.load()
+    done: list[evals.Run] = []
+    for model in models:
+        try:
+            ref, client = registry.open(model)
+        except LLMError as exc:
+            _die(exc)
+        for task in tasks:
+            for attempt in range(runs):
+                # Only the first run of a fresh recording records afresh.
+                fresh = mode == "record" and attempt == 0 and model == models[0]
+                ui.stderr.print(
+                    f"[meta]{ref.spec} · {task.id}"
+                    + (f" ({attempt + 1}/{runs})" if runs > 1 else "")
+                    + "…[/meta]"
+                )
+                run = evals.run_task(
+                    task,
+                    ref,
+                    client,
+                    cassettes=evals.cassette_dir(path),
+                    mode="record" if fresh else ("offline" if offline else "auto"),
+                    budget=budget,
+                    delegates=not no_delegate,
+                )
+                if run.error:
+                    ui.stderr.print(f"[warn]  {run.error}[/warn]")
+                done.append(run)
+    detail, totals = evals.report(done)
+    ui.console.print(detail)
+    ui.console.print(totals)
+    ui.console.print(f"[meta]saved {evals.save(done, path)}[/meta]")
+
+
 @app.command()
 def init() -> None:
     """Write a starter config file with alias and provider examples."""

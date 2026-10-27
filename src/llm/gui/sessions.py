@@ -43,7 +43,11 @@ def apply_settings(
         session.switch(ref, client)
     session.system = settings.system
     session.params = _params(settings)
-    session.tools = tools.web_toolbox() if settings.web else None
+    # Keep a box that is already there: it holds the pages read and calls made.
+    if not settings.web:
+        session.tools = None
+    elif session.tools is None:
+        session.tools = tools.web_toolbox()
 
 
 def _params(settings: Settings) -> dict[str, float]:

@@ -23,7 +23,7 @@ def test_schema_is_openai_shaped() -> None:
 
 
 def test_default_toolbox_offers_search_and_fetch() -> None:
-    assert web_toolbox().names == ["web_search", "fetch_url", "find_in_page"]
+    assert web_toolbox().names == ["web_search", "fetch_url", "find_in_page", "record"]
 
 
 def test_arguments_are_parsed_from_json() -> None:
@@ -79,7 +79,7 @@ def test_an_empty_toolbox_is_falsy() -> None:
 def test_a_box_can_be_extended_with_your_own_tools() -> None:
     clock = Tool("now", "the time", {"type": "object", "properties": {}}, lambda: "12")
     box = ToolBox([*web_toolbox().tools, clock])
-    assert box.names == ["web_search", "fetch_url", "find_in_page", "now"]
+    assert box.names == ["web_search", "fetch_url", "find_in_page", "record", "now"]
     assert box.call("now", "{}") == "12"
 
 
@@ -322,3 +322,38 @@ def test_cached_pages_expire(monkeypatch) -> None:
     clock[0] += web.PAGE_TTL + 1
     pages.text("https://a.com")
     assert len(reads) == 2
+
+
+# -- the record tool ------------------------------------------------------------------
+
+
+def test_record_confirms_what_it_recorded() -> None:
+    out = web_toolbox().call("record", '{"item": "Via Carota", "status": "done"}')
+    assert out == "Recorded: Via Carota is done."
+
+
+def test_record_with_a_bad_status_shows_how_to_call_it() -> None:
+    out = web_toolbox().call("record", '{"item": "x", "status": "maybe"}')
+    assert out.startswith("Error: status must be one of")
+    assert '"status" (string)' in out
+
+
+# -- boxes for sub-agents -------------------------------------------------------------
+
+
+def test_a_child_box_shares_what_was_tried() -> None:
+    box, runs = _counting(_blocked)
+    box.call("fetch_url", '{"url": "https://a.com/"}')
+    child = box.child()
+    assert "not run" in child.call("fetch_url", '{"url": "https://a.com/"}')
+    assert len(runs) == 1
+    assert child.events["refused"] == 1
+    assert box.events["refused"] == 0
+
+
+def test_a_child_box_shares_blocked_sites() -> None:
+    box, runs = _counting(_blocked)
+    box.call("fetch_url", '{"url": "https://a.com/1"}')
+    box.call("fetch_url", '{"url": "https://a.com/2"}')
+    box.child().call("fetch_url", '{"url": "https://a.com/3"}')
+    assert len(runs) == 2
