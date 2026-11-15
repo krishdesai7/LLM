@@ -3,12 +3,20 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import httpx
+import httpx._client
 import pytest
 
 from llm import web
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
+
     from httpx._client import Client
+    from httpx._models import Request, Response
+
+    from llm.web import FetchError
+
 
 HTML = """
 <html><head><title>t</title><style>.a{color:red}</style></head>
@@ -22,7 +30,7 @@ HTML = """
 
 
 @pytest.fixture(autouse=True)
-def _no_backend_env(monkeypatch) -> None:
+def _no_backend_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for backend in web.backends():
         for var in (backend.env_var, backend.url_var):
             if var:
@@ -74,7 +82,7 @@ def test_non_http_schemes_are_refused(url: str) -> None:
         web.fetch(url)
 
 
-def test_unresolvable_hosts_are_reported(monkeypatch) -> None:
+def test_unresolvable_hosts_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*_args, **_kwargs):
         raise OSError("nodename nor servname provided")
 
@@ -86,19 +94,21 @@ def test_unresolvable_hosts_are_reported(monkeypatch) -> None:
 # -- fetching ---------------------------------------------------------------
 
 
-def _serve(monkeypatch, handler) -> None:
+def _serve(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> None:
     """Point the fetcher at an in-process transport, bypassing DNS."""
-    monkeypatch.setattr(web, "_assert_public", lambda _url: None)
-    real_client = httpx.Client
+    monkeypatch.setattr(web, "_assert_public", lambda _url: None)  # pyrefly: ignore[implicit-any-lambda]
+    real_client: type[httpx._client.Client] = httpx.Client
 
-    def client(**kwargs) -> Client:
+    def client(**kwargs: Any) -> Client:
         kwargs["transport"] = httpx.MockTransport(handler)
         return real_client(**kwargs)
 
     monkeypatch.setattr(web.httpx, "Client", client)
 
 
-def test_fetch_returns_extracted_text(monkeypatch) -> None:
+def test_fetch_returns_extracted_text(monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200, html=HTML, headers={"content-type": "text/html; charset=utf-8"}
@@ -110,7 +120,9 @@ def test_fetch_returns_extracted_text(monkeypatch) -> None:
     assert "<h1>" not in text
 
 
-def test_pages_are_requested_the_way_a_browser_would(monkeypatch) -> None:
+def test_pages_are_requested_the_way_a_browser_would(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -125,7 +137,7 @@ def test_pages_are_requested_the_way_a_browser_would(monkeypatch) -> None:
     assert seen[0].headers["accept-language"].startswith("en")
 
 
-def test_fetch_truncates_long_pages(monkeypatch) -> None:
+def test_fetch_truncates_long_pages(monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="x" * 5000, headers={"content-type": "text/pl"})
 
@@ -135,7 +147,7 @@ def test_fetch_truncates_long_pages(monkeypatch) -> None:
     assert "[truncated at 100 characters]" in text
 
 
-def test_fetch_follows_redirects_up_to_a_limit(monkeypatch) -> None:
+def test_fetch_follows_redirects_up_to_a_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path != "/final":
             return httpx.Response(302, headers={"location": "/final"})
@@ -145,7 +157,7 @@ def test_fetch_follows_redirects_up_to_a_limit(monkeypatch) -> None:
     assert web.fetch("https://example.com/start") == "arrived"
 
 
-def test_endless_redirects_give_up(monkeypatch) -> None:
+def test_endless_redirects_give_up(monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"location": "/again"})
 
@@ -154,7 +166,7 @@ def test_endless_redirects_give_up(monkeypatch) -> None:
         web.fetch("https://example.com/")
 
 
-def test_oversized_responses_are_refused(monkeypatch) -> None:
+def test_oversized_responses_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -177,21 +189,29 @@ CLOUDFLARE_CHALLENGE = """
 """
 
 
-def _failure(monkeypatch, handler, url: str = "https://www.example.com/menu"):
+def _failure(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[[httpx.Request], httpx.Response],
+    url: str = "https://www.example.com/menu",
+) -> FetchError:
     _serve(monkeypatch, handler)
     with pytest.raises(web.FetchError) as info:
         web.fetch(url)
     return info.value
 
 
-def _status(code: int, text: str = "nope", **headers: str):
+def _status(
+    code: int, text: str = "nope", **headers: str
+) -> Callable[[Request], Response]:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(code, text=text, headers=headers)
 
     return handler
 
 
-def test_a_403_is_a_block_that_says_not_to_retry(monkeypatch) -> None:
+def test_a_403_is_a_block_that_says_not_to_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     error = _failure(monkeypatch, _status(403))
     assert error.kind == "blocked"
     assert error.status == 403
@@ -202,7 +222,9 @@ def test_a_403_is_a_block_that_says_not_to_retry(monkeypatch) -> None:
     assert "fail the same way" in message
 
 
-def test_a_cloudflare_challenge_served_as_200_is_still_a_block(monkeypatch) -> None:
+def test_a_cloudflare_challenge_served_as_200_is_still_a_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     error = _failure(
         monkeypatch,
         _status(200, CLOUDFLARE_CHALLENGE, **{"content-type": "text/html"}),
@@ -211,19 +233,23 @@ def test_a_cloudflare_challenge_served_as_200_is_still_a_block(monkeypatch) -> N
     assert "Cloudflare" in str(error)
 
 
-def test_a_challenge_header_marks_a_503_as_a_block(monkeypatch) -> None:
+def test_a_challenge_header_marks_a_503_as_a_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     error = _failure(monkeypatch, _status(503, **{"cf-mitigated": "challenge"}))
     assert error.kind == "blocked"
 
 
-def test_a_long_page_that_mentions_captcha_is_not_a_block(monkeypatch) -> None:
+def test_a_long_page_that_mentions_captcha_is_not_a_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     body = "<html><body><p>" + "Real menu item. " * 300 + "</p>"
     body += '<form><div class="g-recaptcha"></div></form></body></html>'
     _serve(monkeypatch, _status(200, body, **{"content-type": "text/html"}))
     assert "Real menu item." in web.fetch("https://example.com/")
 
 
-def test_a_429_is_rate_limiting_with_the_wait(monkeypatch) -> None:
+def test_a_429_is_rate_limiting_with_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     error = _failure(monkeypatch, _status(429, **{"retry-after": "30"}))
     assert error.kind == "rate_limited"
     assert error.retry_after == pytest.approx(30)
@@ -231,19 +257,21 @@ def test_a_429_is_rate_limiting_with_the_wait(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("code", [404, 410])
-def test_missing_pages_are_not_found(monkeypatch, code: int) -> None:
+def test_missing_pages_are_not_found(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
     error = _failure(monkeypatch, _status(code))
     assert error.kind == "not_found"
     assert not error.retryable
 
 
-def test_server_errors_are_worth_one_retry(monkeypatch) -> None:
+def test_server_errors_are_worth_one_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     error = _failure(monkeypatch, _status(502))
     assert error.kind == "server_error"
     assert error.retryable
 
 
-def test_timeouts_are_classified(monkeypatch) -> None:
+def test_timeouts_are_classified(monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("slow", request=request)
 
@@ -252,7 +280,7 @@ def test_timeouts_are_classified(monkeypatch) -> None:
     assert error.retryable
 
 
-def test_refused_connections_are_unreachable(monkeypatch) -> None:
+def test_refused_connections_are_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
 
@@ -261,7 +289,7 @@ def test_refused_connections_are_unreachable(monkeypatch) -> None:
     assert "connection refused" in str(error)
 
 
-def test_a_page_with_no_text_needs_javascript(monkeypatch) -> None:
+def test_a_page_with_no_text_needs_javascript(monkeypatch: pytest.MonkeyPatch) -> None:
     body = "<html><body><div id='root'></div><script>app()</script></body></html>"
     error = _failure(monkeypatch, _status(200, body, **{"content-type": "text/html"}))
     assert error.kind == "needs_js"
@@ -279,36 +307,38 @@ def test_the_keyless_backend_is_the_fallback() -> None:
     assert web.active_backend().name == "duckduckgo"
 
 
-def test_a_configured_api_wins(monkeypatch) -> None:
+def test_a_configured_api_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
     assert web.active_backend().name == "tavily"
 
 
-def test_priority_order_is_respected(monkeypatch) -> None:
+def test_priority_order_is_respected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "brv-x")
     assert web.active_backend().name == "brave"
 
 
-def test_the_backend_can_be_pinned(monkeypatch) -> None:
+def test_the_backend_can_be_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "brv-x")
     monkeypatch.setenv("LLM_SEARCH_BACKEND", "exa")
     assert web.active_backend().name == "exa"
 
 
-def test_an_unknown_pin_is_an_error(monkeypatch) -> None:
+def test_an_unknown_pin_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_SEARCH_BACKEND", "altavista")
     with pytest.raises(web.WebError, match="unknown LLM_SEARCH_BACKEND"):
         web.active_backend()
 
 
-def test_a_pinned_but_unconfigured_backend_explains_itself(monkeypatch) -> None:
+def test_a_pinned_but_unconfigured_backend_explains_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("LLM_SEARCH_BACKEND", "brave")
     with pytest.raises(web.WebError, match="not configured"):
         web.search("anything")
 
 
-def test_searxng_needs_an_instance_url(monkeypatch) -> None:
+def test_searxng_needs_an_instance_url(monkeypatch: pytest.MonkeyPatch) -> None:
     backend = next(b for b in web.backends() if b.name == "searxng")
     assert not backend.is_ready()
     monkeypatch.setenv("SEARXNG_URL", "http://localhost:8888")
@@ -318,7 +348,7 @@ def test_searxng_needs_an_instance_url(monkeypatch) -> None:
 # -- backend requests -------------------------------------------------------
 
 
-def test_brave_results_are_normalised(monkeypatch) -> None:
+def test_brave_results_are_normalised(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "brv-x")
     seen: dict[str, object] = {}
 
@@ -348,7 +378,7 @@ def test_brave_results_are_normalised(monkeypatch) -> None:
     assert seen == {"token": "brv-x", "query": "python 3.14"}
 
 
-def test_search_failures_become_web_errors(monkeypatch) -> None:
+def test_search_failures_become_web_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
 
     def handler(_request: httpx.Request) -> httpx.Response:
@@ -359,7 +389,9 @@ def test_search_failures_become_web_errors(monkeypatch) -> None:
         web.search("anything")
 
 
-def test_results_are_capped_at_the_requested_count(monkeypatch) -> None:
+def test_results_are_capped_at_the_requested_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
 
     def handler(_request: httpx.Request) -> httpx.Response:
@@ -377,7 +409,7 @@ def test_results_are_capped_at_the_requested_count(monkeypatch) -> None:
     assert len(web.search("q", count=3)) == 3
 
 
-def test_duckduckgo_html_is_parsed(monkeypatch) -> None:
+def test_duckduckgo_html_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
     page = """
     <table>
       <tr><td><a rel="nofollow" class="result-link" href="https://a.example/">A
@@ -415,7 +447,7 @@ def _lines(count: int, width: int = 99) -> str:
     return "".join(f"{i:04d}" + "x" * (width - 4) + "\n" for i in range(count)).rstrip()
 
 
-def test_read_returns_the_whole_page(monkeypatch) -> None:
+def test_read_returns_the_whole_page(monkeypatch: pytest.MonkeyPatch) -> None:
     body = _lines(200)
     _serve(monkeypatch, _status(200, body, **{"content-type": "text/plain"}))
     assert web.read("https://example.com/") == body
