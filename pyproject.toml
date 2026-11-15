@@ -10,43 +10,39 @@ dependencies = [
   "granian>=2.8.5",
   "httpx>=0.28.1",
   "litestar>=2.25.0",
-  "openai>=3.37",
+  "openai>=3.51.0",
   "prompt-toolkit>=3.0.53",
   "questionary>=2.1.1",
   "rich>=15.0.0",
-  "typer>=0.27.3",
+  "typer>=0.29.1",
 ]
 
 [project.scripts]
 llm = "llm:main"
 
-
 [dependency-groups]
 dev = [
-  "pyrefly>=1.4.0",
-  "pytest>=9.1.1",
-  "ruff>=0.17.2",
-  "ty>=0.0.91",
+  "pyrefly>=1.4.1",
+  "pytest>=9.2.0",
+  "ruff>=0.17.5",
+  "ty>=0.0.104",
 ]
-
 
 [build-system]
 requires = ["uv_build>=0.11.32,<0.14.0"]
 build-backend = "uv_build"
-
 
 [tool.pyrefly]
 check-unannotated-defs = true
 infer-return-types = "checked"
 # so test modules can import the shared fakes in tests/conftest.py
 search-path = ["src", "tests"]
+min-severity = "info"
+preset = "strict"
+infer-param-types-from-docstring = true
+strict-callable-subtyping = true
+treat-all-caps-as-final = true
 permissive-ignores = true
-
-
-[tool.uv]
-required-version = ">=0.11.30"
-preview-features = true
-
 
 [tool.ruff]
 src = ["src"]
@@ -100,3 +96,7 @@ runtime-evaluated-decorators = [
 quote-style = "double"
 indent-style = "space"
 docstring-code-format = true
+
+[tool.uv]
+required-version = ">=0.11.30"
+preview-features = true
