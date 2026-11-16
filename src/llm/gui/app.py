@@ -23,8 +23,9 @@ from litestar.params import FromPath, JSONBody
 from litestar.response import ServerSentEvent
 from litestar.static_files import create_static_files_router
 
-from .. import catalog, reddit, ui
-from ..registry import LLMError, Registry, UnknownModelError
+from .. import balance, catalog, reddit, ui
+from ..registry import LLMError, Provider, Registry, UnknownModelError
+from .meter import BalanceMeter
 from .runs import ChatRun, RunBusyError, RunManager
 from .security import Guard
 from .sessions import apply_settings, build_session
@@ -79,6 +80,7 @@ class Hub:
         self.store = store
         self.runs = runs
         self.reap_interval = reap_interval
+        self.meter = BalanceMeter(store)
         self._sessions: dict[str, ChatSession] = {}
         self._lock = threading.Lock()
 
@@ -104,6 +106,14 @@ class Hub:
         )
         with self._lock:
             self._sessions.setdefault(stored.id, built)
+
+    def account_of(self, stored: StoredChat) -> Provider | None:
+        """The provider whose balance this chat spends, if it reports one."""
+        try:
+            provider = self.registry.resolve(stored.settings.model).provider
+        except LLMError:
+            return None
+        return provider if balance.supports(provider) else None
 
     def forget(self, chat_id: str) -> None:
         with self._lock:
@@ -237,11 +247,13 @@ def reply(
     chat_id: FromPath[str], data: JSONBody[ReplyBody], state: State
 ) -> ServerSentEvent:
     hub: Hub = state.hub
-    hub.store.load(chat_id)  # 404 first
+    stored = hub.store.load(chat_id)  # 404 first
     prompt = data.prompt.strip()
     if not prompt:
         raise ClientException(detail="the prompt is empty")
     session = hub.session(chat_id)
+    if hub.runs.get(chat_id) is None and (account := hub.account_of(stored)):
+        hub.meter.switch(account, chat_id)
     try:
         run = hub.runs.start(chat_id, session, hub.store, prompt, data.owner)
     except RunBusyError:
@@ -249,6 +261,22 @@ def reply(
             status_code=409, detail="a reply is already in progress"
         ) from None
     return ServerSentEvent(_sse(run, 0))
+
+
+@get("/api/chats/{chat_id:str}/cost", sync_to_thread=True)
+def chat_cost(chat_id: FromPath[str], state: State) -> dict[str, Any]:
+    """What the chat has cost so far, by its provider's balance; see meter.py."""
+    hub: Hub = state.hub
+    account = hub.account_of(hub.store.load(chat_id))
+    if account is None:
+        return {"tracked": False}
+    reading = hub.meter.settle(account)
+    return {
+        "tracked": True,
+        "spent": hub.store.load(chat_id).spent,  # after settling, which may add
+        "balance": None if reading is None else reading.available,
+        "currency": None if reading is None else reading.currency,
+    }
 
 
 @post("/api/chats/{chat_id:str}/attach", status_code=200, sync_to_thread=True)
@@ -289,6 +317,7 @@ _ROUTES = [
     delete_chat,
     put_settings,
     reply,
+    chat_cost,
     attach,
     stop,
     heartbeat,

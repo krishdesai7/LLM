@@ -2,7 +2,8 @@
 
 Every line is an object with a ``type``: ``meta`` (first line), ``settings``
 (written at creation and again whenever the user changes one; the latest
-wins) or ``message``. Appending never rewrites earlier bytes, so a crash can
+wins), ``message``, or ``spent`` (money the chat cost, in the provider's
+currency, as measured by :mod:`llm.gui.meter`; the chat's cost is their sum). Appending never rewrites earlier bytes, so a crash can
 at worst truncate the last line, which loading ignores.
 """
 
@@ -63,6 +64,7 @@ class StoredChat:
     updated: float
     settings: Settings
     messages: list[Message]
+    spent: float = 0.0
 
 
 def default_root() -> Path:
@@ -93,6 +95,9 @@ class ChatStore:
 
     def set_settings(self, chat_id: str, settings: Settings) -> None:
         self._append(chat_id, _settings_to_dict(settings))
+
+    def add_spent(self, chat_id: str, amount: float) -> None:
+        self._append(chat_id, {"type": "spent", "amount": amount})
 
     def load(self, chat_id: str) -> StoredChat:
         path = self._path(chat_id)
@@ -280,6 +285,7 @@ def _parse(path: Path) -> StoredChat | None:
     meta: dict[str, Any] | None = None
     settings: Settings | None = None
     messages: list[Message] = []
+    spent = 0.0
     for number, raw in enumerate(text.splitlines()):
         try:
             record = json.loads(raw)
@@ -292,6 +298,8 @@ def _parse(path: Path) -> StoredChat | None:
                 settings = _settings_from_dict(record)
             elif kind == "message":
                 messages.append(_message_from_dict(record))
+            elif kind == "spent" and _is_number(record["amount"]):
+                spent += record["amount"]
         except ValueError, KeyError, TypeError:
             if number == 0:
                 return None
@@ -306,6 +314,7 @@ def _parse(path: Path) -> StoredChat | None:
         updated=updated,
         settings=settings,
         messages=_without_dangling_tool_calls(messages),
+        spent=spent,
     )
 
 
