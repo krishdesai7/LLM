@@ -120,7 +120,7 @@ FEED_XML = """<?xml version="1.0" encoding="UTF-8"?>
 @pytest.fixture(autouse=True)
 def _no_instance(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(reddit.REDDIT_URL_VAR, raising=False)
-    monkeypatch.setattr(reddit.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(reddit, "_sleep", lambda _seconds: None)
     # no test may start a real Redlib
     monkeypatch.setattr(reddit.shutil, "which", lambda _name: None)
     monkeypatch.setattr(reddit, "_launched", [])
@@ -382,7 +382,7 @@ def test_the_feed_rate_limit_is_waited_out_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     waits: list[float] = []
-    monkeypatch.setattr(reddit.time, "sleep", waits.append)
+    monkeypatch.setattr(reddit, "_sleep", waits.append)
     replies = iter(
         [
             httpx.Response(429, headers={"x-ratelimit-reset": "42"}),

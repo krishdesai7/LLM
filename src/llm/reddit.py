@@ -27,6 +27,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from typing import override
 from urllib.parse import urlparse
 
 import httpx
@@ -49,6 +50,8 @@ _LOCAL_HOSTS = {"127.0.0.1": "127.0.0.1", "localhost": "127.0.0.1", "::1": "::1"
 #: The Redlib this session started, if any; stopped when the session exits.
 _launched: list[subprocess.Popen[bytes]] = []
 _start_lock = threading.Lock()
+#: Private clock so tests can skip waits without patching `time.sleep` globally.
+_sleep = time.sleep
 
 
 def handles(url: str) -> bool:
@@ -169,7 +172,7 @@ def _start_locked(base: str) -> bool:
     while proc.poll() is None and time.monotonic() < deadline:
         if _answering(base, timeout=1.0):
             return True
-        time.sleep(0.1)
+        _sleep(0.1)
     return False
 
 
@@ -260,6 +263,7 @@ class _RedlibParser(HTMLParser):
         self.comments: list[_Comment] = []
         self._open: list[_Open] = []
 
+    @override
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = dict(attrs)
         classes = set((values.get("class") or "").split())
@@ -293,6 +297,7 @@ class _RedlibParser(HTMLParser):
         text_field = next((f for c, f in _TEXT_FIELDS.items() if c in classes), None)
         self._push(tag, field=text_field)
 
+    @override
     def handle_endtag(self, tag: str) -> None:
         if tag in _VOID_TAGS:
             return
@@ -305,6 +310,7 @@ class _RedlibParser(HTMLParser):
                 del self._open[index:]
                 return
 
+    @override
     def handle_data(self, data: str) -> None:
         name, owner = self._field(), self._owner()
         if name in {None, "skip"} or owner is None:
@@ -422,7 +428,7 @@ def _via_feed(path: str) -> str:
             if exc.response.status_code != 429:
                 raise
             if attempt == 0:
-                time.sleep(_reset_seconds(exc.response))
+                _sleep(_reset_seconds(exc.response))
             continue
         return render_feed(response.text, thread="/comments/" in route)
     msg = (

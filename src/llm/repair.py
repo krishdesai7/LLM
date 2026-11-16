@@ -249,7 +249,7 @@ def _calls_in(value: Any, names: Collection[str]) -> Iterator[tuple[str, str]]:
             for key in ("arguments", "parameters", "args", "input")
             if key in value
         ),
-        {},
+        {},  # pyrefly: ignore[implicit-any-empty-container]
     )
     call = _call(name, arguments, names)
     if call is not None:
