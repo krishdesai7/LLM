@@ -304,7 +304,7 @@ def test_a_tool_loop_sends_the_rounds_reasoning_back(make_session: Any) -> None:
 # -- research notes -------------------------------------------------------------
 
 
-def _recorded(args: dict, call_id: str = "r1") -> list[Message]:
+def _recorded(args: dict[str, Any], call_id: str = "r1") -> list[Message]:
     call = ToolCall(call_id, "record", json.dumps(args))
     return [
         Message("assistant", "", tool_calls=[call]),
