@@ -4,14 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+        content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
   <title>llm</title>
+  <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <div class="app">
     <aside class="side">
-      <button class="new" id="new-chat" type="button">＋ New chat</button>
+      <div class="brand">
+        <span class="wordmark">llm</span>
+        <button class="new" id="new-chat" type="button" title="Start a new chat">New chat</button>
+      </div>
       <nav class="chat-list" id="chat-list" aria-label="Chats"></nav>
     </aside>
 
@@ -20,9 +25,10 @@
         <button type="button" class="model" id="model-label" title="Chat settings"></button>
         <div class="tools">
           <span class="cost" id="cost" hidden></span>
-          <button type="button" id="web-toggle" aria-pressed="false" title="Let the model search the web"></button>
-          <button type="button" id="thinking-toggle" title="Expand or collapse all thinking (Alt+T)">Thinking ▾</button>
-          <button type="button" id="settings-open" title="Model, system prompt, temperature">Settings</button>
+          <button type="button" class="chip" id="web-toggle" aria-pressed="false" title="Let the model search the web"></button>
+          <button type="button" class="chip" id="thinking-toggle" title="Expand or collapse all thinking (Alt+T)">Thinking</button>
+          <button type="button" class="chip" id="settings-open" title="Model, system prompt, temperature">Settings</button>
+          <button type="button" class="theme-toggle" id="theme-toggle" title="Light or dark" aria-label="Switch between light and dark">◐</button>
         </div>
       </header>
 
@@ -35,9 +41,12 @@
 
       <form class="composer" id="composer">
         <div class="column">
-          <textarea id="prompt" rows="1" placeholder="Message… (Enter sends, Shift+Enter for a new line)" autofocus></textarea>
-          <button class="send" id="send" type="submit">Send</button>
-          <button class="stop" id="stop" type="button" hidden>Stop</button>
+          <div class="box">
+            <textarea id="prompt" rows="1" placeholder="Message…" autofocus></textarea>
+            <button class="send" id="send" type="submit">Send</button>
+            <button class="stop" id="stop" type="button" hidden>Stop</button>
+          </div>
+          <div class="hint">Enter sends · Shift+Enter for a new line · Alt+T toggles thinking</div>
         </div>
       </form>
     </main>
@@ -45,6 +54,7 @@
 
   <dialog id="settings">
     <form method="dialog" id="settings-form">
+      <div class="eyebrow">Chat settings</div>
       <div class="row">
         <div>
           <label for="set-provider">Provider</label>
@@ -58,7 +68,7 @@
       </div>
       <label for="set-system">System prompt</label>
       <textarea id="set-system"></textarea>
-      <label for="set-temperature">Temperature (blank for the provider default)</label>
+      <label for="set-temperature">Temperature <span class="aside">· blank for the provider default</span></label>
       <input id="set-temperature" type="number" min="0" max="2" step="0.1">
       <div class="problem" id="set-problem" hidden></div>
       <div class="actions">

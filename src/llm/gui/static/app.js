@@ -25,6 +25,7 @@ const els = {
   web: $("web-toggle"),
   thinking: $("thinking-toggle"),
   settingsOpen: $("settings-open"),
+  theme: $("theme-toggle"),
   flash: $("flash"),
   redlib: $("redlib-notice"),
   box: $("messages"),
@@ -74,8 +75,35 @@ const PURIFY = {
   FORBID_ATTR: ["style", "srcset"],
 };
 
-function renderMarkdown(text) {
-  return DOMPurify.sanitize(marked.parse(text), PURIFY);
+// Fills `node` with the rendered text. Code blocks get a copy button and tables
+// a scrolling wrapper; both are added after sanitizing (DOMPurify drops buttons).
+function fillMarkdown(node, text) {
+  const fragment = DOMPurify.sanitize(marked.parse(text), { ...PURIFY, RETURN_DOM_FRAGMENT: true });
+  for (const pre of fragment.querySelectorAll("pre")) {
+    const wrap = el("div", "codeblock");
+    const copy = el("button", "copy", "Copy");
+    copy.type = "button";
+    pre.replaceWith(wrap);
+    wrap.append(copy, pre);
+  }
+  for (const table of fragment.querySelectorAll("table")) {
+    const wrap = el("div", "table-wrap");
+    table.replaceWith(wrap);
+    wrap.append(table);
+  }
+  node.replaceChildren(fragment);
+}
+
+async function copyCode(button) {
+  const code = button.parentElement.querySelector("pre");
+  try {
+    await navigator.clipboard.writeText(code.textContent);
+    button.textContent = "Copied";
+  } catch {
+    button.textContent = "Couldn’t copy";
+  }
+  button.classList.add("copied");
+  setTimeout(() => { button.textContent = "Copy"; button.classList.remove("copied"); }, 1500);
 }
 
 // -- small helpers ----------------------------------------------------------------
@@ -206,14 +234,14 @@ class Turn {
       answer.scheduled = true;
       requestAnimationFrame(() => {
         answer.scheduled = false;
-        keepingPinned(() => { answer.div.innerHTML = renderMarkdown(answer.text); });
+        keepingPinned(() => fillMarkdown(answer.div, answer.text));
       });
     }
   }
 
   closeAnswer() {
     if (!this.answer) return;
-    this.answer.div.innerHTML = renderMarkdown(this.answer.text);
+    fillMarkdown(this.answer.div, this.answer.text);
     this.answer = null;
   }
 
@@ -251,7 +279,7 @@ class Turn {
 
   addAnswer(text) {
     const div = el("div", "answer");
-    div.innerHTML = renderMarkdown(text);
+    fillMarkdown(div, text);
     this.root.append(div);
   }
 }
@@ -259,7 +287,9 @@ class Turn {
 function renderMessages(messages) {
   els.column.replaceChildren();
   if (!messages.length) {
-    els.column.append(el("div", "empty", "What's on your mind?"));
+    const empty = el("div", "empty");
+    empty.append(el("div", "eyebrow", currentSettings().model || "No model chosen"), el("h1", "", "What’s on your mind?"));
+    els.column.append(empty);
     return;
   }
   let turn = null;
@@ -542,9 +572,11 @@ const currentSettings = () => state.chat?.settings ?? state.draft;
 function updateHeader() {
   const settings = currentSettings();
   els.model.textContent = settings.model || "Choose a model";
-  els.web.textContent = `🌐 Web ${settings.web ? "on" : "off"}`;
+  els.web.textContent = "Web";
   els.web.setAttribute("aria-pressed", String(Boolean(settings.web)));
-  els.web.title = [state.info?.backend, state.reddit?.message].filter(Boolean).join("\n");
+  els.web.title = [`Web search ${settings.web ? "on" : "off"}`, state.info?.backend, state.reddit?.message].filter(Boolean).join("\n");
+  const eyebrow = els.column.querySelector(".empty .eyebrow");
+  if (eyebrow) eyebrow.textContent = settings.model || "No model chosen";
   renderRedlibNotice();
 }
 
@@ -680,6 +712,27 @@ async function saveSettings(event) {
   }
 }
 
+// -- theme ------------------------------------------------------------------------------
+
+// theme.js has already applied the saved or system theme before first paint.
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("theme", next); } catch { /* storage blocked */ }
+}
+
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (event) => {
+  let saved = null;
+  try { saved = localStorage.getItem("theme"); } catch { /* storage blocked */ }
+  if (!saved) document.documentElement.dataset.theme = event.matches ? "dark" : "light";
+});
+
+// The composer floats over the bottom of the scroll; pad the scroll by its height
+// so the last message can always be scrolled clear of it.
+new ResizeObserver(() => {
+  els.box.style.setProperty("--composer-h", `${els.composer.offsetHeight}px`);
+}).observe(els.composer);
+
 // -- input ------------------------------------------------------------------------------
 
 function autosize() {
@@ -700,6 +753,11 @@ els.newChat.addEventListener("click", newChat);
 els.web.addEventListener("click", toggleWeb);
 els.thinking.addEventListener("click", toggleAllThinking);
 els.settingsOpen.addEventListener("click", () => openSettings());
+els.theme.addEventListener("click", toggleTheme);
+els.column.addEventListener("click", (event) => {
+  const button = event.target.closest(".codeblock .copy");
+  if (button) copyCode(button);
+});
 els.model.addEventListener("click", () => openSettings());
 els.provider.addEventListener("change", loadModelOptions);
 els.form.addEventListener("submit", saveSettings);
