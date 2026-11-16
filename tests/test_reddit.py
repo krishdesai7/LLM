@@ -350,6 +350,36 @@ def test_status_says_when_it_will_be_started(monkeypatch: pytest.MonkeyPatch) ->
     assert "starts on the first link" in reddit.status()
 
 
+def test_check_without_an_instance_is_unset() -> None:
+    assert reddit.check() == reddit.RedlibStatus("unset", None, reddit.status())
+
+
+def test_check_sees_a_running_redlib(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089/")
+    monkeypatch.setattr(reddit, "_answering", lambda *_a, **_k: True)
+    status = reddit.check()
+    assert (status.state, status.base) == ("running", "http://127.0.0.1:8089")
+
+
+def test_check_says_a_local_redlib_is_not_running_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
+    redlib = _FakeRedlib(monkeypatch)
+    assert reddit.check().state == "startable"
+    assert redlib.launches == []  # checking never starts it
+
+
+def test_check_says_an_unreachable_redlib_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://redlib.example.com:8089")
+    monkeypatch.setattr(reddit, "_answering", lambda *_a, **_k: False)
+    status = reddit.check()
+    assert status.state == "down"
+    assert "not responding" in status.message
+
+
 # -- the feed route ---------------------------------------------------------
 
 

@@ -25,6 +25,7 @@ const els = {
   thinking: $("thinking-toggle"),
   settingsOpen: $("settings-open"),
   flash: $("flash"),
+  redlib: $("redlib-notice"),
   box: $("messages"),
   column: $("column"),
   composer: $("composer"),
@@ -44,6 +45,7 @@ const els = {
 
 const state = {
   info: null, // /api/state
+  reddit: null, // /api/reddit: {state, base, message}
   chats: [], // sidebar summaries
   chat: null, // the open chat: {id, settings, running}; null for an unsaved new chat
   draft: { model: "", system: null, temperature: null, web: false }, // settings for a new chat
@@ -339,6 +341,7 @@ async function follow(path, body, { accepted = null, rejected = null } = {}) {
       state.abort = null;
       setBusy(false);
       refreshChats();
+      if (currentSettings().web) refreshReddit(); // a Reddit link may have started or lost it
     }
   }
   return null;
@@ -536,7 +539,34 @@ function updateHeader() {
   els.model.textContent = settings.model || "Choose a model";
   els.web.textContent = `🌐 Web ${settings.web ? "on" : "off"}`;
   els.web.setAttribute("aria-pressed", String(Boolean(settings.web)));
-  els.web.title = state.info ? state.info.backend : "";
+  els.web.title = [state.info?.backend, state.reddit?.message].filter(Boolean).join("\n");
+  renderRedlibNotice();
+}
+
+// Redlib only matters when the model can fetch pages, so the notice shows only
+// with web on. Not having Redlib configured at all is a choice, not a problem.
+function renderRedlibNotice() {
+  const reddit = state.reddit;
+  let message = "";
+  if (currentSettings().web && reddit?.state === "down") {
+    message = `Redlib at ${reddit.base} isn't responding. Reddit links will come from Reddit's feeds, which carry only some of the comments.`;
+  } else if (currentSettings().web && reddit?.state === "startable") {
+    message = `Redlib at ${reddit.base} isn't running. It will be started on the first Reddit link.`;
+  } else if (currentSettings().web && reddit?.state === "error") {
+    message = reddit.message;
+  }
+  els.redlib.textContent = message;
+  els.redlib.hidden = !message;
+  els.redlib.classList.toggle("bad", reddit?.state === "down" || reddit?.state === "error");
+}
+
+async function refreshReddit() {
+  try {
+    state.reddit = await getJSON("/api/reddit");
+  } catch (error) {
+    state.reddit = { state: "error", base: null, message: `Could not check whether Redlib is running: ${error.message}` };
+  }
+  updateHeader();
 }
 
 async function changeSettings(next) {
@@ -554,6 +584,7 @@ async function changeSettings(next) {
 async function toggleWeb() {
   try {
     await changeSettings({ ...currentSettings(), web: !currentSettings().web });
+    if (currentSettings().web) refreshReddit();
   } catch (error) {
     flash(error.message);
   }
@@ -662,11 +693,13 @@ async function start() {
   renderMessages([]);
   updateHeader();
   await refreshChats();
+  refreshReddit();
   heartbeat();
   setInterval(heartbeat, 5000);
   setInterval(() => {
     if (state.abort || state.chats.some((chat) => chat.running)) refreshChats();
   }, 3000);
+  setInterval(() => { if (currentSettings().web) refreshReddit(); }, 30000);
   els.prompt.focus();
 }
 

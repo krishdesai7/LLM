@@ -17,7 +17,7 @@ import pytest
 from conftest import REF, GatedClient, default_round
 from litestar.testing import TestClient
 
-from llm import catalog
+from llm import catalog, reddit
 from llm.chat import ChatSession
 from llm.gui.app import create_app
 from llm.gui.runs import ChatRun, RunManager
@@ -403,6 +403,18 @@ def test_state_lists_providers_and_the_search_backend(
     assert {"name": "fake", "title": "fake", "ready": True} in state["providers"]
     assert isinstance(state["backend"], str)
     assert state["default_model"] is None
+
+
+def test_reddit_reports_whether_redlib_is_up(
+    client: TestClient[Litestar], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    down = reddit.RedlibStatus("down", "http://127.0.0.1:8089", "not responding")
+    monkeypatch.setattr(reddit, "check", lambda: down)
+    assert client.get("/api/reddit").json() == {
+        "state": "down",
+        "base": "http://127.0.0.1:8089",
+        "message": "not responding",
+    }
 
 
 def test_models_come_from_the_catalog(

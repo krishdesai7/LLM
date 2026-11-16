@@ -27,14 +27,22 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import override
+from typing import Literal, override
 from urllib.parse import urlparse
 
 import httpx
 
 from . import web
 
-__all__ = ["REDDIT_URL_VAR", "fetch", "handles", "instance_url", "render_redlib"]
+__all__ = [
+    "REDDIT_URL_VAR",
+    "RedlibStatus",
+    "check",
+    "fetch",
+    "handles",
+    "instance_url",
+    "render_redlib",
+]
 
 REDDIT_URL_VAR = "LLM_REDDIT_URL"
 #: Threads are dense with useful text, so they get more room than other pages.
@@ -63,16 +71,38 @@ def instance_url() -> str | None:
     return os.environ.get(REDDIT_URL_VAR, "").strip().rstrip("/") or None
 
 
-def status() -> str:
-    """One line for ``llm web``: which route Reddit links take."""
+@dataclass(frozen=True, slots=True)
+class RedlibStatus:
+    """Whether Redlib is up, for ``llm web`` and the GUI.
+
+    ``state`` is ``"unset"`` (no instance configured, so feeds are used),
+    ``"running"``, ``"startable"`` (not running, but we will start it on the
+    first Reddit link) or ``"down"`` (not answering, so feeds are the fallback).
+    """
+
+    state: Literal["unset", "running", "startable", "down"]
+    base: str | None
+    message: str
+
+
+def check() -> RedlibStatus:
+    """Probe the configured Redlib, if any."""
     base = instance_url()
     if base is None:
-        return f"reddit via its feeds (~1 page/min); set {REDDIT_URL_VAR} for Redlib"
+        msg = f"reddit via its feeds (~1 page/min); set {REDDIT_URL_VAR} for Redlib"
+        return RedlibStatus("unset", None, msg)
     if _answering(base, timeout=2.0):
-        return f"reddit via Redlib at {base}"
+        return RedlibStatus("running", base, f"reddit via Redlib at {base}")
     if _launch_command(base) is not None:
-        return f"reddit via Redlib at {base} (not running; starts on the first link)"
-    return f"reddit via Redlib at {base}, which is not responding (feeds as fallback)"
+        msg = f"reddit via Redlib at {base} (not running; starts on the first link)"
+        return RedlibStatus("startable", base, msg)
+    msg = f"reddit via Redlib at {base}, which is not responding (feeds as fallback)"
+    return RedlibStatus("down", base, msg)
+
+
+def status() -> str:
+    """One line for ``llm web``: which route Reddit links take."""
+    return check().message
 
 
 def fetch(url: str, *, max_chars: int = REDDIT_PAGE_CHARS) -> str:

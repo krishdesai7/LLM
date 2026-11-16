@@ -23,7 +23,7 @@ from litestar.params import FromPath, JSONBody
 from litestar.response import ServerSentEvent
 from litestar.static_files import create_static_files_router
 
-from .. import catalog, ui
+from .. import catalog, reddit, ui
 from ..registry import LLMError, Registry, UnknownModelError
 from .runs import ChatRun, RunBusyError, RunManager
 from .security import Guard
@@ -156,6 +156,12 @@ def app_state(state: State) -> dict[str, Any]:
     }
 
 
+@get("/api/reddit", sync_to_thread=True)
+def reddit_status() -> dict[str, str | None]:
+    """Whether Redlib is up. Kept out of /api/state since it probes the network."""
+    return asdict(reddit.check())
+
+
 @get("/api/models/{provider:str}", sync_to_thread=True)
 def models(provider: FromPath[str], state: State) -> list[str]:
     hub: Hub = state.hub
@@ -275,6 +281,7 @@ def heartbeat(data: JSONBody[OwnerBody], state: State) -> None:
 _ROUTES = [
     index,
     app_state,
+    reddit_status,
     models,
     list_chats,
     create_chat,
