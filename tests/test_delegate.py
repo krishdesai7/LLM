@@ -71,7 +71,9 @@ def _delegations(*tasks: tuple[str, str | None]) -> list[Any]:
     return chunks
 
 
-def _report(text: str = "Summary of what I found.\nStatus: done") -> Callable:
+def _report(
+    text: str = "Summary of what I found.\nStatus: done",
+) -> Callable[[str, int], list[Any]]:
     def reply(_task: str, _round: int) -> list[Any]:
         return [text_chunk(text), FakeChunk(usage=FakeUsage(5, 5))]
 
@@ -87,7 +89,7 @@ def _session(router: Router, **kwargs: Any) -> ChatSession:
     return ChatSession(ref=REF, client=router, **kwargs)  # ty: ignore[invalid-argument-type]
 
 
-def _one_delegation(child: Callable | None = None) -> Router:
+def _one_delegation(child: Callable[[str, int], list[Any]] | None = None) -> Router:
     return Router(
         [_delegations(("Find X's vegetarian dishes.", "X")), [text_chunk("Final.")]],
         child or _report(),

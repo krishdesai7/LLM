@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+from typing import TYPE_CHECKING
 
 import pytest
 
 from llm.chat import Message, ToolCall
 from llm.ledger import FINDING_CHARS, Ledger
 
+if TYPE_CHECKING:
+    from typing import Any
 
-def _ledger(*calls: dict) -> Ledger:
+
+def _ledger(*calls: dict[str, Any]) -> Ledger:
     ledger = Ledger()
     for args in calls:
         ledger.apply(args)
@@ -111,7 +115,9 @@ def test_big_notes_are_compacted_but_keep_every_item() -> None:
 # -- rebuilt from the conversation -------------------------------------------------
 
 
-def _record(call_id: str, args: dict | str, result: str = "Recorded.") -> list[Message]:
+def _record(
+    call_id: str, args: dict[str, Any] | str, result: str = "Recorded."
+) -> list[Message]:
     arguments = args if isinstance(args, str) else json.dumps(args)
     call = ToolCall(call_id, "record", arguments)
     return [
