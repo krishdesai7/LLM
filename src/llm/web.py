@@ -20,7 +20,7 @@ import threading
 import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, override
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -750,6 +750,7 @@ class _TextExtractor(HTMLParser):
         self._parts: list[str] = []
         self._skip_depth = 0
 
+    @override
     def handle_starttag(self, tag: str, attrs: object) -> None:
         del attrs
         if tag in _SKIP_TAGS:
@@ -757,12 +758,14 @@ class _TextExtractor(HTMLParser):
         elif tag in _BREAK_TAGS:
             self._parts.append("\n")
 
+    @override
     def handle_endtag(self, tag: str) -> None:
         if tag in _SKIP_TAGS and self._skip_depth:
             self._skip_depth -= 1
         elif tag in _BREAK_TAGS:
             self._parts.append("\n")
 
+    @override
     def handle_data(self, data: str) -> None:
         if not self._skip_depth and data.strip():
             self._parts.append(data)
@@ -781,6 +784,7 @@ class _DuckDuckGoParser(HTMLParser):
         self._href = ""
         self._title: list[str] = []
 
+    @override
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = dict(attrs)
         classes = (values.get("class") or "").split()
@@ -792,6 +796,7 @@ class _DuckDuckGoParser(HTMLParser):
             self._in_snippet = True
             self._snippets.append("")
 
+    @override
     def handle_endtag(self, tag: str) -> None:
         if tag == "a" and self._in_link:
             self._in_link = False
@@ -799,6 +804,7 @@ class _DuckDuckGoParser(HTMLParser):
         elif tag == "td" and self._in_snippet:
             self._in_snippet = False
 
+    @override
     def handle_data(self, data: str) -> None:
         if self._in_link:
             self._title.append(data)
