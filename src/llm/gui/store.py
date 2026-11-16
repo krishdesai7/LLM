@@ -3,8 +3,9 @@
 Every line is an object with a ``type``: ``meta`` (first line), ``settings``
 (written at creation and again whenever the user changes one; the latest
 wins), ``message``, or ``spent`` (money the chat cost, in the provider's
-currency, as measured by :mod:`llm.gui.meter`; the chat's cost is their sum). Appending never rewrites earlier bytes, so a crash can
-at worst truncate the last line, which loading ignores.
+currency, as measured by :mod:`llm.gui.meter`; the chat's cost is their sum).
+Appending never rewrites earlier bytes, so a crash can at worst truncate the
+last line, which loading ignores.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import os
 import re
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -283,28 +284,21 @@ def _parse(path: Path) -> StoredChat | None:
         return None
 
     meta: dict[str, Any] | None = None
-    settings: Settings | None = None
-    messages: list[Message] = []
-    spent = 0.0
+    body = _Body()
     for number, raw in enumerate(text.splitlines()):
         try:
             record = json.loads(raw)
-            kind = record["type"]
             if number == 0:
-                if kind != "meta":
+                if record["type"] != "meta":
                     return None
                 meta = record
-            elif kind == "settings":
-                settings = _settings_from_dict(record)
-            elif kind == "message":
-                messages.append(_message_from_dict(record))
-            elif kind == "spent" and _is_number(record["amount"]):
-                spent += record["amount"]
+            else:
+                body.take(record)
         except ValueError, KeyError, TypeError:
             if number == 0:
                 return None
             continue  # a truncated or damaged line: skip it
-    if meta is None or settings is None:
+    if meta is None or body.settings is None:
         return None
     return StoredChat(
         id=path.stem,
@@ -312,10 +306,29 @@ def _parse(path: Path) -> StoredChat | None:
         if _is_number(meta.get("created"))
         else updated,
         updated=updated,
-        settings=settings,
-        messages=_without_dangling_tool_calls(messages),
-        spent=spent,
+        settings=body.settings,
+        messages=_without_dangling_tool_calls(body.messages),
+        spent=body.spent,
     )
+
+
+@dataclass(slots=True)
+class _Body:
+    """What the lines after ``meta`` add up to."""
+
+    settings: Settings | None = None
+    messages: list[Message] = field(default_factory=list)
+    spent: float = 0.0
+
+    def take(self, record: dict[str, Any]) -> None:
+        """Fold in one record; raises on a damaged one, changing nothing."""
+        kind = record["type"]
+        if kind == "settings":
+            self.settings = _settings_from_dict(record)
+        elif kind == "message":
+            self.messages.append(_message_from_dict(record))
+        elif kind == "spent":
+            self.spent += _number(record["amount"], 0.0)
 
 
 def _without_dangling_tool_calls(messages: list[Message]) -> list[Message]:
