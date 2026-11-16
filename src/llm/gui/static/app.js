@@ -21,6 +21,7 @@ const els = {
   list: $("chat-list"),
   newChat: $("new-chat"),
   model: $("model-label"),
+  cost: $("cost"),
   web: $("web-toggle"),
   thinking: $("thinking-toggle"),
   settingsOpen: $("settings-open"),
@@ -342,6 +343,8 @@ async function follow(path, body, { accepted = null, rejected = null } = {}) {
       setBusy(false);
       refreshChats();
       if (currentSettings().web) refreshReddit(); // a Reddit link may have started or lost it
+      refreshCost();
+      setTimeout(refreshCost, 20000); // billing can land a little after the reply
     }
   }
   return null;
@@ -374,6 +377,7 @@ async function openChat(id) {
   state.draft = { ...state.draft, model: chat.settings.model };
   updateHeader();
   renderSidebar();
+  refreshCost();
 
   let messages = chat.messages;
   if (chat.running) {
@@ -397,6 +401,7 @@ function newChat() {
   state.turn = null;
   renderMessages([]);
   updateHeader();
+  els.cost.hidden = true;
   renderSidebar();
   els.prompt.focus();
 }
@@ -579,6 +584,31 @@ async function changeSettings(next) {
   state.chat.settings = next;
   state.draft = { ...state.draft, model: next.model };
   updateHeader();
+  refreshCost(); // a different provider may not report a balance
+}
+
+// -- cost ---------------------------------------------------------------------------
+
+// Shown only for chats whose provider reports an account balance (Moonshot).
+async function refreshCost() {
+  const id = state.chat?.id;
+  if (!id) return;
+  let cost;
+  try {
+    cost = await getJSON(`/api/chats/${encodeURIComponent(id)}/cost`);
+  } catch {
+    return; // keep the last figure
+  }
+  if (state.chat?.id !== id) return;
+  els.cost.hidden = !cost.tracked;
+  if (!cost.tracked) return;
+  const balance = cost.balance === null ? "balance unavailable" : `balance ${money(cost.balance, cost.currency)}`;
+  els.cost.textContent = `This chat ${money(cost.spent, cost.currency)} · ${balance}`;
+}
+
+function money(amount, currency) {
+  const symbol = currency === "CNY" ? "¥" : "$";
+  return symbol + amount.toFixed(amount < 1 ? 4 : 2);
 }
 
 async function toggleWeb() {
@@ -700,6 +730,7 @@ async function start() {
     if (state.abort || state.chats.some((chat) => chat.running)) refreshChats();
   }, 3000);
   setInterval(() => { if (currentSettings().web) refreshReddit(); }, 30000);
+  setInterval(() => { if (state.abort) refreshCost(); }, 10000); // while a reply runs here
   els.prompt.focus();
 }
 

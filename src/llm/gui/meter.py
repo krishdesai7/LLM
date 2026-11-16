@@ -39,10 +39,10 @@ class BalanceMeter:
     def __init__(
         self,
         store: ChatStore,
-        read: Callable[[Provider], balance.Balance | None] = balance.read,
+        read: Callable[[Provider], balance.Balance | None] | None = None,
     ) -> None:
         self._store = store
-        self._read = read
+        self._read = read  # None: balance.read, looked up when needed
         self._accounts: dict[str, _Account] = {}
         # Held across the network read, so two readings can never both charge
         # the same drop.
@@ -60,7 +60,7 @@ class BalanceMeter:
             return self._settle(provider)
 
     def _settle(self, provider: Provider) -> balance.Balance | None:
-        reading = self._read(provider)
+        reading = (self._read or balance.read)(provider)
         if reading is None:
             return None
         account = self._accounts.setdefault(provider.name, _Account())

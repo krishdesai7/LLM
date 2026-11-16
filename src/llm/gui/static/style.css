@@ -101,7 +101,8 @@ button { cursor: pointer; }
   color: var(--mute);
 }
 .top .model { color: var(--ink); font-weight: 600; }
-.top .tools { display: flex; gap: 6px; }
+.top .tools { display: flex; gap: 6px; align-items: center; }
+.top .cost { margin-right: 6px; font-variant-numeric: tabular-nums; }
 .top button, .composer button, dialog button {
   border: 1px solid var(--line);
   border-radius: 8px;

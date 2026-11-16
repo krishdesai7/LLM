@@ -17,7 +17,7 @@ import pytest
 from conftest import REF, GatedClient, default_round
 from litestar.testing import TestClient
 
-from llm import catalog, reddit
+from llm import balance, catalog, reddit
 from llm.chat import ChatSession
 from llm.gui.app import create_app
 from llm.gui.runs import ChatRun, RunManager
@@ -414,6 +414,42 @@ def test_reddit_reports_whether_redlib_is_up(
         "state": "down",
         "base": "http://127.0.0.1:8089",
         "message": "not responding",
+    }
+
+
+def test_cost_is_not_tracked_for_providers_without_a_balance(
+    client: TestClient[Litestar],
+) -> None:
+    chat_id = _new_chat(client)
+    assert client.get(f"/api/chats/{chat_id}/cost").json() == {"tracked": False}
+
+
+def test_cost_is_the_balance_drop_since_the_reply_started(
+    app: Litestar, client: TestClient[Litestar], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    readings = [20.0, 19.75, None]
+    monkeypatch.setattr(balance, "supports", lambda _provider: True)
+    monkeypatch.setattr(
+        balance,
+        "read",
+        lambda _p: (
+            None if (v := readings.pop(0)) is None else balance.Balance(v, "USD")
+        ),
+    )
+    chat_id = _new_chat(client)
+    assert _reply(app, chat_id).join().status_code == 200  # reads 20.0
+    assert client.get(f"/api/chats/{chat_id}/cost").json() == {
+        "tracked": True,
+        "spent": 0.25,
+        "balance": 19.75,
+        "currency": "USD",
+    }
+    # a failed reading keeps what was charged and says the balance is unknown
+    assert client.get(f"/api/chats/{chat_id}/cost").json() == {
+        "tracked": True,
+        "spent": 0.25,
+        "balance": None,
+        "currency": None,
     }
 
 

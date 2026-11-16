@@ -324,3 +324,19 @@ def test_a_deleted_chat_leaves_the_sidebar_and_a_new_one_joins(
     store.delete(gone)
     fresh = store.create(SETTINGS)
     assert [s.id for s in store.summaries()] == [fresh]
+
+
+def test_spent_lines_add_up_and_damaged_ones_are_skipped(
+    store: ChatStore, tmp_path: Path
+) -> None:
+    chat_id = store.create(SETTINGS)
+    assert store.load(chat_id).spent == 0
+    store.add_spent(chat_id, 0.25)
+    store.append_message(chat_id, Message("user", "hi"))
+    store.add_spent(chat_id, 0.125)
+    path = tmp_path / "chats" / f"{chat_id}.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"type": "spent", "amount": "lots"}\n{"type": "spent"}\n')
+    loaded = store.load(chat_id)
+    assert loaded.spent == pytest.approx(0.375)
+    assert loaded.messages == [Message("user", "hi")]
