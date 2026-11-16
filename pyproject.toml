@@ -43,6 +43,7 @@ infer-param-types-from-docstring = true
 strict-callable-subtyping = true
 treat-all-caps-as-final = true
 permissive-ignores = true
+errors.implicit-any-lambda = false
 
 [tool.ruff]
 src = ["src"]

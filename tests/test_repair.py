@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+from typing import TYPE_CHECKING
 
 import pytest
 
 from llm.repair import canonical_name, looks_like_call, parse_arguments, recover_calls
+
+if TYPE_CHECKING:
+    from typing import Any
 
 NAMES = ("web_search", "fetch_url")
 
@@ -69,7 +73,7 @@ def test_names_are_matched_up_to_formatting(raw: str, name: str | None) -> None:
 # -- calls written as text ------------------------------------------------------
 
 
-def _recovered(text: str) -> tuple[list[tuple[str, dict]], str]:
+def _recovered(text: str) -> tuple[list[tuple[str, dict[str, Any]]], str]:
     found = recover_calls(text, NAMES)
     assert found is not None, "expected a call to be recovered"
     return [(n, json.loads(a)) for n, a in found.calls], found.rest

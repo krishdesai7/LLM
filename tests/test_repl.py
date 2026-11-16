@@ -22,7 +22,11 @@ class _ScriptedPrompt:
 
 
 @pytest.fixture
-def drive(monkeypatch, capsys, fake_registry) -> Any:
+def drive(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fake_registry: Any,
+) -> Any:
     """Run the REPL over scripted input and return everything it printed."""
 
     def _drive(lines: list[str], session: Any) -> str:
@@ -83,7 +87,9 @@ def test_exit_command_stops_the_loop(drive: Any, make_session: Any) -> None:
     assert session.messages == []
 
 
-def test_save_writes_a_transcript(drive: Any, make_session: Any, tmp_path) -> None:
+def test_save_writes_a_transcript(
+    drive: Any, make_session: Any, tmp_path: Path
+) -> None:
     target = tmp_path / "out.md"
     session = make_session()
     drive(["hi", f"/save {target}"], session)
@@ -91,7 +97,7 @@ def test_save_writes_a_transcript(drive: Any, make_session: Any, tmp_path) -> No
 
 
 def test_api_errors_do_not_kill_the_session(
-    drive: Any, make_session: Any, monkeypatch
+    drive: Any, make_session: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from openai import APIError
 

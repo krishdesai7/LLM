@@ -98,7 +98,7 @@ def _serve(
     monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
 ) -> None:
     """Point the fetcher at an in-process transport, bypassing DNS."""
-    monkeypatch.setattr(web, "_assert_public", lambda _url: None)  # pyrefly: ignore[implicit-any-lambda]
+    monkeypatch.setattr(web, "_assert_public", lambda _url: None)
     real_client: type[httpx._client.Client] = httpx.Client
 
     def client(**kwargs: Any) -> Client:

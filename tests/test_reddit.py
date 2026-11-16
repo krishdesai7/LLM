@@ -9,6 +9,7 @@ from llm import reddit, web
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Any
 
     from httpx._client import Client
     from httpx._models import Request, Response
@@ -117,7 +118,7 @@ FEED_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 @pytest.fixture(autouse=True)
-def _no_instance(monkeypatch) -> None:
+def _no_instance(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(reddit.REDDIT_URL_VAR, raising=False)
     monkeypatch.setattr(reddit.time, "sleep", lambda _seconds: None)
     # no test may start a real Redlib
@@ -128,8 +129,8 @@ def _no_instance(monkeypatch) -> None:
 class _FakeRedlib:
     """Stands in for ``subprocess.Popen``; Redlib "answers" once launched."""
 
-    def __init__(self, monkeypatch, *, exits: bool = False) -> None:
-        self.launches: list[tuple[list[str], dict]] = []
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, exits: bool = False) -> None:
+        self.launches: list[tuple[list[str], dict[str, Any]]] = []
         self.exits = exits
         self.stopped_at_exit: list[object] = []
         monkeypatch.setattr(reddit.shutil, "which", lambda _name: "/bin/redlib")
@@ -141,11 +142,11 @@ class _FakeRedlib:
     def running(self) -> bool:
         return bool(self.launches) and not self.exits
 
-    def _popen(self, command, **kwargs) -> Self:
+    def _popen(self, command: list[str], **kwargs: Any) -> Self:
         self.launches.append((command, kwargs))
         return self
 
-    def _at_exit(self, _func, proc) -> None:
+    def _at_exit(self, _func: Any, proc: Any) -> None:
         self.stopped_at_exit.append(proc)
 
     def poll(self) -> int | None:
@@ -163,7 +164,9 @@ def _thread_once_running(redlib: _FakeRedlib) -> Callable[[Request], Response]:
     return handler
 
 
-def _serve(monkeypatch, handler) -> list[httpx.Request]:
+def _serve(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> list[httpx.Request]:
     """Answer every HTTP request in-process, recording what was asked."""
     seen: list[httpx.Request] = []
     monkeypatch.setattr(web, "_assert_public", lambda _url: None)
@@ -173,7 +176,7 @@ def _serve(monkeypatch, handler) -> list[httpx.Request]:
         seen.append(request)
         return handler(request)
 
-    def client(**kwargs) -> Client:
+    def client(**kwargs: Any) -> Client:
         kwargs["transport"] = httpx.MockTransport(recording)
         return real_client(**kwargs)
 
@@ -244,7 +247,9 @@ def test_unrecognised_pages_render_nothing() -> None:
 # -- the Redlib route -------------------------------------------------------
 
 
-def test_fetch_goes_through_the_configured_instance(monkeypatch) -> None:
+def test_fetch_goes_through_the_configured_instance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089/")
     seen = _serve(monkeypatch, lambda _r: httpx.Response(200, html=THREAD_HTML))
     text = web.fetch("https://old.reddit.com/r/FoodNYC/comments/1kjzwrv/?sort=top")
@@ -254,21 +259,23 @@ def test_fetch_goes_through_the_configured_instance(monkeypatch) -> None:
     assert "u/Garcon" in text
 
 
-def test_short_links_map_to_the_comments_route(monkeypatch) -> None:
+def test_short_links_map_to_the_comments_route(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
     seen = _serve(monkeypatch, lambda _r: httpx.Response(200, html=THREAD_HTML))
     web.fetch("https://redd.it/1kjzwrv")
     assert seen[0].url.path == "/comments/1kjzwrv"
 
 
-def test_instance_errors_are_reported(monkeypatch) -> None:
+def test_instance_errors_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
     _serve(monkeypatch, lambda _r: httpx.Response(404, html="<p>Post not found</p>"))
     with pytest.raises(web.WebError, match="404"):
         web.fetch("https://www.reddit.com/r/x/comments/zzz/")
 
 
-def test_an_unreachable_instance_falls_back_to_the_feed(monkeypatch) -> None:
+def test_an_unreachable_instance_falls_back_to_the_feed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -287,7 +294,9 @@ def test_an_unreachable_instance_falls_back_to_the_feed(monkeypatch) -> None:
 THREAD_URL = "https://www.reddit.com/r/FoodNYC/comments/1kjzwrv/"
 
 
-def test_a_local_instance_that_is_down_gets_started(monkeypatch) -> None:
+def test_a_local_instance_that_is_down_gets_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://localhost:8089")
     redlib = _FakeRedlib(monkeypatch)
     _serve(monkeypatch, _thread_once_running(redlib))
@@ -300,7 +309,9 @@ def test_a_local_instance_that_is_down_gets_started(monkeypatch) -> None:
     assert redlib.stopped_at_exit == [redlib]
 
 
-def test_it_is_started_at_most_once_per_session(monkeypatch) -> None:
+def test_it_is_started_at_most_once_per_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
     redlib = _FakeRedlib(monkeypatch)
     _serve(monkeypatch, _thread_once_running(redlib))
@@ -309,7 +320,9 @@ def test_it_is_started_at_most_once_per_session(monkeypatch) -> None:
     assert len(redlib.launches) == 1
 
 
-def test_a_redlib_that_exits_falls_back_to_the_feed(monkeypatch) -> None:
+def test_a_redlib_that_exits_falls_back_to_the_feed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
     redlib = _FakeRedlib(monkeypatch, exits=True)
     _serve(monkeypatch, _thread_once_running(redlib))
@@ -321,7 +334,9 @@ def test_a_redlib_that_exits_falls_back_to_the_feed(monkeypatch) -> None:
 @pytest.mark.parametrize(
     "base", ["http://redlib.example.com:8089", "http://127.0.0.1", "http://10.0.0.5:80"]
 )
-def test_only_a_local_url_with_a_port_is_started(monkeypatch, base: str) -> None:
+def test_only_a_local_url_with_a_port_is_started(
+    monkeypatch: pytest.MonkeyPatch, base: str
+) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, base)
     redlib = _FakeRedlib(monkeypatch)
     _serve(monkeypatch, _thread_once_running(redlib))
@@ -329,7 +344,7 @@ def test_only_a_local_url_with_a_port_is_started(monkeypatch, base: str) -> None
     assert redlib.launches == []
 
 
-def test_status_says_when_it_will_be_started(monkeypatch) -> None:
+def test_status_says_when_it_will_be_started(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
     _FakeRedlib(monkeypatch)
     assert "starts on the first link" in reddit.status()
@@ -338,7 +353,7 @@ def test_status_says_when_it_will_be_started(monkeypatch) -> None:
 # -- the feed route ---------------------------------------------------------
 
 
-def test_without_an_instance_the_feed_is_used(monkeypatch) -> None:
+def test_without_an_instance_the_feed_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = _serve(monkeypatch, lambda _r: httpx.Response(200, text=FEED_XML))
     text = web.fetch("https://www.reddit.com/r/FoodNYC/comments/1kjzwrv/")
     assert str(seen[0].url) == "https://www.reddit.com/r/FoodNYC/comments/1kjzwrv/.rss"
@@ -347,13 +362,15 @@ def test_without_an_instance_the_feed_is_used(monkeypatch) -> None:
     assert "u/Garcon · 2025-05-11: Via Carota" in text
 
 
-def test_the_feed_is_asked_for_with_a_descriptive_user_agent(monkeypatch) -> None:
+def test_the_feed_is_asked_for_with_a_descriptive_user_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen = _serve(monkeypatch, lambda _r: httpx.Response(200, text=FEED_XML))
     web.fetch("https://www.reddit.com/r/FoodNYC/comments/1kjzwrv/")
     assert seen[0].headers["user-agent"] == web.USER_AGENT
 
 
-def test_feed_urls_keep_the_query(monkeypatch) -> None:
+def test_feed_urls_keep_the_query(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = _serve(monkeypatch, lambda _r: httpx.Response(200, text=FEED_XML))
     web.fetch("https://www.reddit.com/r/FoodNYC/search?q=italian&restrict_sr=on")
     assert str(seen[0].url) == (
@@ -361,7 +378,9 @@ def test_feed_urls_keep_the_query(monkeypatch) -> None:
     )
 
 
-def test_the_feed_rate_limit_is_waited_out_once(monkeypatch) -> None:
+def test_the_feed_rate_limit_is_waited_out_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     waits: list[float] = []
     monkeypatch.setattr(reddit.time, "sleep", waits.append)
     replies = iter(
@@ -377,7 +396,7 @@ def test_the_feed_rate_limit_is_waited_out_once(monkeypatch) -> None:
     assert waits == [42.0]
 
 
-def test_a_persistent_rate_limit_is_explained(monkeypatch) -> None:
+def test_a_persistent_rate_limit_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
     _serve(
         monkeypatch, lambda _r: httpx.Response(429, headers={"x-ratelimit-reset": "9"})
     )
@@ -385,7 +404,7 @@ def test_a_persistent_rate_limit_is_explained(monkeypatch) -> None:
         web.fetch("https://www.reddit.com/r/FoodNYC/comments/1kjzwrv/")
 
 
-def test_a_non_feed_reply_is_an_error(monkeypatch) -> None:
+def test_a_non_feed_reply_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     _serve(monkeypatch, lambda _r: httpx.Response(200, html="<html>login</html>"))
     with pytest.raises(web.WebError, match="feed"):
         web.fetch("https://www.reddit.com/r/FoodNYC/comments/1kjzwrv/")

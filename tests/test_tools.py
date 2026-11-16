@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING
 
 from llm import web
 from llm.tools import Tool, ToolBox, web_toolbox
+
+if TYPE_CHECKING:
+    from typing import Any
+
+    import pytest
 
 
 def _box(fn: Any) -> ToolBox:
@@ -253,7 +258,7 @@ def test_a_new_turn_resets_counts_but_not_memory() -> None:
 # -- paging through cached pages ------------------------------------------------------
 
 
-def _reads(monkeypatch, text: str) -> list[str]:
+def _reads(monkeypatch: pytest.MonkeyPatch, text: str) -> list[str]:
     """Stand in for the network: every page is ``text``; returns the URLs read."""
     reads: list[str] = []
 
@@ -272,7 +277,9 @@ def test_the_web_tools_include_find_in_page() -> None:
     assert "find_in_page" in web_toolbox().names
 
 
-def test_reading_on_through_a_page_fetches_it_once(monkeypatch) -> None:
+def test_reading_on_through_a_page_fetches_it_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     reads = _reads(monkeypatch, LONG)
     box = web_toolbox()
     first = box.call("fetch_url", '{"url": "https://a.com/menu"}')
@@ -286,7 +293,7 @@ def test_reading_on_through_a_page_fetches_it_once(monkeypatch) -> None:
     assert f"line {offset // 100:03d}" in second
 
 
-def test_find_in_page_uses_the_cached_page(monkeypatch) -> None:
+def test_find_in_page_uses_the_cached_page(monkeypatch: pytest.MonkeyPatch) -> None:
     reads = _reads(monkeypatch, LONG + "Eggplant parmigiana (vegetarian)\n")
     box = web_toolbox()
     box.call("fetch_url", '{"url": "https://a.com/menu"}')
@@ -297,7 +304,9 @@ def test_find_in_page_uses_the_cached_page(monkeypatch) -> None:
     assert "Eggplant parmigiana" in found
 
 
-def test_find_in_page_fetches_a_page_it_has_not_seen(monkeypatch) -> None:
+def test_find_in_page_fetches_a_page_it_has_not_seen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     reads = _reads(monkeypatch, "Burrata (v)")
     found = web_toolbox().call(
         "find_in_page", '{"url": "https://b.com", "query": "burrata"}'
@@ -306,14 +315,14 @@ def test_find_in_page_fetches_a_page_it_has_not_seen(monkeypatch) -> None:
     assert "Burrata" in found
 
 
-def test_each_toolbox_has_its_own_cache(monkeypatch) -> None:
+def test_each_toolbox_has_its_own_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     reads = _reads(monkeypatch, "page")
     web_toolbox().call("fetch_url", '{"url": "https://a.com"}')
     web_toolbox().call("fetch_url", '{"url": "https://a.com"}')
     assert len(reads) == 2
 
 
-def test_cached_pages_expire(monkeypatch) -> None:
+def test_cached_pages_expire(monkeypatch: pytest.MonkeyPatch) -> None:
     reads = _reads(monkeypatch, LONG)
     clock = [1_000.0]
     monkeypatch.setattr(web, "_now", lambda: clock[0])
