@@ -78,8 +78,7 @@ The latest release is …
 
 Four tools are offered: `web_search`, `fetch_url`, `find_in_page` and `record`. `/web` toggles them mid-conversation.
 
-Long pages come a part at a time: 6,000 characters, or 25,000 for a Reddit thread, cut at a line break and ending with the offset to read on from. `find_in_page` searches a page for words or a phrase ("vegetarian", "eggplant parm") and returns the matching passages with their offsets, best matches first, so the model can jump to the part of a long menu or thread it needs. Each conversation keeps the pages it has read for an hour, so reading on or
-searching costs no new request.
+Long pages come a part at a time: 6,000 characters, or 25,000 for a Reddit thread, cut at a line break and ending with the offset to read on from. `find_in_page` searches a page for words or a phrase ("vegetarian", "eggplant parm") and returns the matching passages with their offsets, best matches first, so the model can jump to the part of a long menu or thread it needs. Each conversation keeps the pages it has read for an hour, so reading on or searching costs no new request.
 
 A turn may make up to 60 tool calls (`TOOL_BUDGET` in `src/llm/chat.py`), enough to follow a thread out to each place it names. As the budget runs low, tool results remind the model to wrap up; once it is spent, the model gets one more round with tools switched off, so the turn still ends in an answer.
 
@@ -310,11 +309,12 @@ session.tools = ToolBox([*web_toolbox().tools, clock])
 
 ## Development
 
-The project pins Python 3.14 (`.python-version`): the GUI's dependencies (Litestar needs `pyyaml`) don't all ship 3.15 wheels yet.
+Ty (bundled into `uv check`) is used as an advisory but not gating typechecker.
 
 ```shell
 uv format
 uv run ruff check
 uv run pyrefly check
+uv check
 uv run pytest
 ```
