@@ -1,0 +1,59 @@
+# Development
+
+## Checks
+
+```shell
+uv format
+uv run ruff check
+uv run pyrefly check
+uv check
+uv run pytest
+```
+
+Ty, which runs as part of `uv check`, is advisory: its findings don't block a change. Pyrefly runs in strict mode (see `[tool.pyrefly]` in `pyproject.toml`).
+
+The GUI's browser libraries are vendored, with no build step. For their versions, hashes and update procedure, see [`src/llm/gui/static/vendor/README.md`](../src/llm/gui/static/vendor/README.md).
+
+## Library use
+
+The CLI is a thin shell over two pieces you can use directly:
+
+```python
+from llm import ChatSession, Registry
+
+registry = Registry.load()
+ref, client = registry.open("kimi-k3")  # a plain openai.OpenAI client
+
+session = ChatSession(ref=ref, client=client, system="be terse")
+for delta in session.stream("hello"):
+    if delta.kind == "text":
+        print(delta.text, end="")
+```
+
+`ChatSession` keeps the message list, tracks token usage, runs the tool loop, and tags every streamed fragment by kind:
+
+- `text`
+- `reasoning`
+- `tool_call`
+- `tool_result`
+- `notice`
+
+Reasoning and tool chatter never leak into the answer. A tool is just a schema plus a callable, so writing your own takes a few lines:
+
+```python
+from datetime import UTC, datetime
+
+from llm.tools import Tool, ToolBox, web_toolbox
+
+clock = Tool(
+    name="now",
+    description="The current time, ISO-8601, UTC.",
+    parameters={"type": "object", "properties": {}},
+    run=lambda: datetime.now(UTC).isoformat(),
+)
+session.tools = ToolBox([*web_toolbox().tools, clock])
+```
+
+`ToolBox.call` never raises. A failing tool returns its error as text, so the model can recover instead of the turn dying.
+
+For how the web tool loop behaves, see [web-access.md](web-access.md). For the GUI's cost meter, see [cost-tracking.md](cost-tracking.md).
