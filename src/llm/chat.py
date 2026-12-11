@@ -12,7 +12,9 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast, override
+
+from llm.repair import Recovered
 
 from . import delegate, ledger, repair
 
@@ -26,15 +28,13 @@ if TYPE_CHECKING:
         ChatCompletionMessageParam,
     )
 
-    from .registry import ModelRef
+    from .registry import ModelRef, ReasoningReplay
     from .tools import ToolBox
 
 __all__: list[str] = ["ChatSession", "Delta", "Message", "ToolCall", "Usage"]
 
-Role: type[Role] = Literal["system", "user", "assistant", "tool"]
-DeltaKind: type[DeltaKind] = Literal[
-    "text", "reasoning", "tool_call", "tool_result", "notice"
-]
+type Role = Literal["system", "user", "assistant", "tool"]
+type DeltaKind = Literal["text", "reasoning", "tool_call", "tool_result", "notice"]
 
 #: Tool calls one turn may make. Research fans out (a thread, then each place
 #: it names, then a fallback source for each), so this is generous; it is a
@@ -159,9 +159,9 @@ class Message:
         ``with_reasoning`` adds an assistant message's ``reasoning_content``,
         even if empty: a model that requires it rejects a message without one.
         """
-        param = self._param()
+        param: ChatCompletionMessageParam = self._param()
         if with_reasoning and self.role == "assistant":
-            cast("dict[str, Any]", param)["reasoning_content"] = self.reasoning
+            cast(typ="dict[str, Any]", val=param)["reasoning_content"] = self.reasoning
         return param
 
     def _param(self) -> ChatCompletionMessageParam:
@@ -215,6 +215,7 @@ class Usage:
             completion_tokens=self.completion_tokens + other.completion_tokens,
         )
 
+    @override
     def __str__(self) -> str:
         return (
             f"{self.prompt_tokens} in / {self.completion_tokens} out "
@@ -267,7 +268,7 @@ class ChatSession:
 
     def tool_names(self) -> list[str]:
         """Every tool the model is offered, ``delegate`` included."""
-        names = self.tools.names if self.tools else []
+        names: list[str] = self.tools.names if self.tools else []
         return [*names, delegate.DELEGATE.name] if self.delegating else names
 
     def system_prompt(self) -> str:
@@ -293,12 +294,14 @@ class ChatSession:
         history.
         """
         head = Message(role="system", content=self.system_prompt())
-        sent = _shortened([*self.messages, *extra], keep=RECENT_TOOL_CHARS)
+        sent: list[Message] = _shortened(
+            messages=[*self.messages, *extra], keep=RECENT_TOOL_CHARS
+        )
         if (notes := self.notes()) and sent:
             # At the end, where the model is looking; never stored in history.
             sent[-1] = replace(sent[-1], content=f"{sent[-1].content}\n\n{notes}")
-        replay = self.ref.reasoning_replay
-        turn = next(
+        replay: ReasoningReplay = self.ref.reasoning_replay
+        turn: int = next(
             (
                 i
                 for i in reversed(range(len(self.messages)))
@@ -312,7 +315,7 @@ class ChatSession:
                 message.as_param(
                     with_reasoning=replay == "all" or (replay == "turn" and i > turn)
                 )
-                for i, message in enumerate(sent)
+                for i, message in enumerate(iterable=sent)
             ),
         ]
 
@@ -351,7 +354,7 @@ class ChatSession:
         while True:
             calls: list[ToolCall] = []
             yield from self._round(requested=calls, final=left <= 0, extra=correction)
-            correction = []
+            correction: list[Message] = []
             if not calls and left > 0 and self.tools:
                 if self._recover(into=calls):
                     self.last_events["recovered"] += len(calls)
@@ -365,7 +368,10 @@ class ChatSession:
                 ):
                     corrected = True
                     self.last_events["corrected"] += 1
-                    correction = [self.messages.pop(), Message("user", CORRECTION)]
+                    correction: list[Message] = [
+                        self.messages.pop(),
+                        Message(role="user", content=CORRECTION),
+                    ]
                     yield Delta(
                         kind="notice",
                         text="the reply wrote a tool call as text that couldn't be "
@@ -396,17 +402,19 @@ class ChatSession:
         The reply is rewritten in history as a proper call, so later requests
         show the model a well-formed call of its own rather than the drift.
         """
-        message = self.messages[-1]
+        message: Message = self.messages[-1]
         if self.tools is None:
             return False
-        found = repair.recover_calls(message.content, self.tool_names())
+        found: Recovered | None = repair.recover_calls(
+            message.content, self.tool_names()
+        )
         if found is None:
             return False
-        base = len(self.messages)
+        base: int = len(self.messages)
         message.content = found.rest
         message.tool_calls = [
             ToolCall(f"recovered_{base}_{i}", name, arguments)
-            for i, (name, arguments) in enumerate(found.calls)
+            for i, (name, arguments) in enumerate(iterable=found.calls)
         ]
         into.extend(message.tool_calls)
         return True
@@ -464,7 +472,7 @@ class ChatSession:
     ) -> Stream[ChatCompletionChunk]:
         options: dict[str, Any] = {}
         if self.tools:
-            schemas = self.tools.schemas()
+            schemas: list[dict[str, Any]] = self.tools.schemas()
             if self.delegating:
                 schemas.append(delegate.DELEGATE.schema())
             options["tools"] = schemas
@@ -497,7 +505,7 @@ class ChatSession:
         caller saving on that event saves it.
         """
         handed: list[ToolCall] = []
-        for index, call in enumerate(calls):
+        for index, call in enumerate(iterable=calls):
             yield Delta(kind="tool_call", text=call.summary())
             if index < budget and self.delegating and delegate.is_delegate(call):
                 handed.append(call)
@@ -505,16 +513,16 @@ class ChatSession:
             if index >= budget:
                 output = "Error: not run, because this turn's tool budget is used up."
             elif self.tools is None:
-                output = f"Error: {call.name} is not available"
+                output: str = f"Error: {call.name} is not available"
             else:
-                output = self.tools.call(call.name, call.arguments)
+                output: str = self.tools.call(call.name, call.arguments)
             self._answer(call, output)
             yield Delta(kind="tool_result", text=_preview(output))
         if handed:
             yield from delegate.run_all(self, handed, self._answer)
-        left = max(0, budget - len(calls))
-        made = self.tool_budget - budget
-        ran = min(len(calls), budget)
+        left: int = max(0, budget - len(calls))
+        made: int = self.tool_budget - budget
+        ran: int = min(len(calls), budget)
         notes: list[str] = []
         if left > 0 and (made + ran) // REMIND_EVERY > made // REMIND_EVERY:
             notes.append(REMINDER)
@@ -631,8 +639,10 @@ def _shortened(messages: list[Message], *, keep: int) -> list[Message]:
     Once a result is shortened it stays shortened, so the prefix providers
     cache stays stable from one round to the next.
     """
-    calls = {call.id: call for message in messages for call in message.tool_calls}
-    unread = next(
+    calls: dict[str, ToolCall] = {
+        call.id: call for message in messages for call in message.tool_calls
+    }
+    unread: int = next(
         (
             i + 1
             for i in reversed(range(len(messages)))
@@ -640,7 +650,7 @@ def _shortened(messages: list[Message], *, keep: int) -> list[Message]:
         ),
         0,
     )
-    sent = list(messages)
+    sent: list[Message] = list(messages)
     seen = 0
     for index in reversed(range(len(messages))):
         message = messages[index]
@@ -649,14 +659,14 @@ def _shortened(messages: list[Message], *, keep: int) -> list[Message]:
         size = len(message.content)
         seen += size
         if index < unread and seen > keep and size > ELIDE_OVER:
-            call = calls.get(message.tool_call_id or "")
+            call: ToolCall | None = calls.get(message.tool_call_id or "")
             sent[index] = replace(message, content=_stub(message.content, call))
     return sent
 
 
 def _stub(content: str, call: ToolCall | None) -> str:
-    what = call.summary() if call is not None else "an earlier tool call"
-    head = _compact(content.split("\n", 1)[0], limit=160)
+    what: str = call.summary() if call is not None else "an earlier tool call"
+    head: str = _compact(arguments=content.split(sep="\n", maxsplit=1)[0], limit=160)
     return (
         f"[Result of {what}: {len(content):,} characters, starting "
         f"{head!r}. Shortened to save room now that newer results have "
@@ -704,7 +714,7 @@ _EVENTS: Final[dict[str, tuple[str, str]]] = {
 
 def _summary(events: Counter[str]) -> str:
     """``harness: 2 tool calls recovered from text, 1 no-progress warning``."""
-    parts = [
+    parts: list[str] = [
         f"{events[key]} {one if events[key] == 1 else many}"
         for key, (one, many) in _EVENTS.items()
         if events[key]

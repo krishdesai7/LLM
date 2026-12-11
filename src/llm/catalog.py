@@ -11,10 +11,12 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from .registry import make_client
 
 if TYPE_CHECKING:
-    from typing import Literal
+    from typing import Any, Literal
 
     from openai._client import OpenAI
     from openai.pagination import SyncPage
@@ -70,8 +72,6 @@ def clear_cache() -> int:
 
 
 def _fetch(provider: Provider) -> list[str]:
-    from .registry import make_client
-
     try:
         client: OpenAI = make_client(provider, timeout=15.0, max_retries=0)
         page: SyncPage[Model] = client.models.list()
