@@ -116,7 +116,7 @@ class GatedClient(FakeClient):
         self.rounds = rounds
         self.gates = {key: threading.Event() for key in gates}
         self.reached = {key: threading.Event() for key in gates}
-        self.completions.create = self._create  # ty: ignore[invalid-assignment]
+        self.completions.create = self._create
         self._calls = 0
 
     def _create(self, **_kwargs: Any) -> GatedStream:
@@ -203,4 +203,4 @@ def fake_registry() -> Registry:
 
 def calls_of(session: ChatSession) -> list[dict[str, Any]]:
     """The requests a session's fake client received."""
-    return session.client.completions.calls  # ty: ignore[unresolved-attribute]
+    return session.client.completions.calls  # ty: ignore[missing-attribute]

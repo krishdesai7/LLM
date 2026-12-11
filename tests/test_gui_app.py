@@ -543,7 +543,7 @@ def test_attaching_hands_the_reply_to_the_new_page(
     chat_id = _new_chat(client)
     first = _reply(app, chat_id)
     script.reached((0, 1))
-    assert runs.get(chat_id).owner == OWNER  # ty: ignore[unresolved-attribute]
+    assert runs.get(chat_id).owner == OWNER
     attached = Background(
         app,
         lambda c: c.post(
@@ -551,7 +551,7 @@ def test_attaching_hands_the_reply_to_the_new_page(
         ),
     )
     deadline = time.monotonic() + 5
-    while runs.get(chat_id).owner != "page-2":  # ty: ignore[unresolved-attribute]
+    while runs.get(chat_id).owner != "page-2":
         assert time.monotonic() < deadline, "ownership never moved"
         time.sleep(0.01)
     script.open((0, 1))
