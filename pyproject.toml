@@ -7,10 +7,10 @@
   license         = "MIT OR Apache-2.0"
   authors         = [{ name = "Krish Desai", email = "krishdesai7@gmail.com" }]
   dependencies    = [
-    "granian>=2.8.9",
+    "granian>=2.8.10",
     "httpx>=0.29",
     "litestar>=2.25.0",
-    "openai>=3.60",
+    "openai>=3.63",
     "prompt-toolkit>=3.0.53",
     "questionary>=2.1.1",
     "rich>=15.0.0",
@@ -24,10 +24,10 @@
 
 [dependency-groups]
   dev = [
-    "pyrefly>=1.5",
+    "pyrefly>=1.5.2",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
-    "ty>=0.0.114",
+    "ty>=1.1",
   ]
 
 
