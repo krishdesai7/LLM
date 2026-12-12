@@ -1,6 +1,6 @@
 # Prioritized Fix Plan & Checklist (`llm`)
 
-Derived from [docs/repo-audit.md](file:///Users/krish/Developer/LLM/docs/repo-audit.md) and your inline comments. Items you marked as low concern (`uv_build` font exclusion, `gui.log` / `redlib.log` / `README.md` permissions, and mobile sidebar layout) are omitted from active work.
+Derived from [docs/audit/2026-12-11/repo-audit.md](file:///Users/krish/Developer/LLM/docs/audit/2026-12-11/repo-audit.md) and your inline comments. Items you marked as low concern (`uv_build` font exclusion, `gui.log` / `redlib.log` / `README.md` permissions, and mobile sidebar layout) are omitted from active work.
 
 ---
 

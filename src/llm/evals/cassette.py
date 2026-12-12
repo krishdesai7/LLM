@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Literal
 
 from .. import web
 from ..registry import LLMError
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from _thread import lock
     from pathlib import Path
     from types import TracebackType
+    from typing import Any, Self
 
     from ..web import Network
 
@@ -92,21 +93,23 @@ class Cassette:
     def search(
         self, query: str, *, count: int = web.DEFAULT_RESULTS
     ) -> list[web.Result]:
-        key = f"{' '.join(query.casefold().split())}|{count}"
-        entry = self._replay("search", key)
+        key: str = f"{' '.join(query.casefold().split())}|{count}"
+        entry: dict[str, Any] | None = self._replay("search", key)
         if entry is None:
             if self.mode == "offline":
-                msg = f"search for {query!r} is not in the recording (offline run)"
+                msg: str = f"search for {query!r} is not in the recording (offline run)"
                 raise web.WebError(msg)
             entry = self._live(
                 "search",
                 key,
-                lambda: {
-                    "results": [asdict(r) for r in web.live_search(query, count=count)]
+                fetch=lambda: {
+                    "results": [
+                        asdict(obj=r) for r in web.live_search(query, count=count)
+                    ]
                 },
             )
         if "error" in entry:
-            raise _error(entry["error"])
+            raise _error(recorded=entry["error"])
         return [web.Result(**result) for result in entry["results"]]
 
     # -- bookkeeping ----------------------------------------------------------------
@@ -120,7 +123,7 @@ class Cassette:
         try:
             entry = fetch()
         except web.WebError as exc:
-            entry = {"error": _recorded(exc)}
+            entry: dict[str, dict[str, Any]] = {"error": _recorded(exc)}
         with self._lock:
             self._entries[kind][key] = entry
             self._changed = True
@@ -128,11 +131,11 @@ class Cassette:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        partial = self.path.with_suffix(".json.partial")
+        partial: Path = self.path.with_suffix(suffix=".json.partial")
         with self._lock:
-            text = json.dumps(self._entries, ensure_ascii=False, indent=1)
-        partial.write_text(text, encoding="utf-8")
-        partial.replace(self.path)
+            text: str = json.dumps(obj=self._entries, ensure_ascii=False, indent=1)
+        partial.write_text(data=text, encoding="utf-8")
+        partial.replace(target=self.path)
 
 
 def _recorded(exc: web.WebError) -> dict[str, Any]:
@@ -146,12 +149,12 @@ def _recorded(exc: web.WebError) -> dict[str, Any]:
                 "retry_after": exc.retry_after,
             }
         }
-    return {"message": str(exc)}
+    return {"message": str(object=exc)}
 
 
 def _error(recorded: dict[str, Any]) -> web.WebError:
     if "fetch" in recorded:
-        fields = recorded["fetch"]
+        fields: Any = recorded["fetch"]
         return web.FetchError(
             fields["kind"],
             fields["url"],
@@ -164,9 +167,9 @@ def _error(recorded: dict[str, Any]) -> web.WebError:
 
 def _load_cassette(path: Path) -> dict[str, Any]:
     try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved: Any = json.loads(s=path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        msg = f"could not read cassette at {path}: {exc}"
+        msg: str = f"could not read cassette at {path}: {exc}"
         raise SuiteError(msg) from exc
     if not isinstance(saved, dict):
         msg = f"invalid cassette at {path}: expected a JSON object"
