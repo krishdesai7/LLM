@@ -245,7 +245,8 @@ The GUI uses the same engine as `llm chat` (models, web search, Reddit, the date
 - **Thinking** appears as a collapsible block with its duration. Click a block to toggle it, or use the _Thinking_ button or <kbd>Alt</kbd>+<kbd>T</kbd> to toggle all of them.
 - **Markdown** is rendered as it streams and sanitised before display, because model output can include text from fetched pages. Images and inline styles are stripped.
 - **Replies keep running** when you switch to another chat, and the sidebar marks busy chats. _Stop_ cancels a reply. Closing the tab also cancels it, after about 15 seconds. Either way, the text that had already arrived is kept.
-- **Settings** (model, system prompt, temperature, web on or off) are set per chat, in the header.
+- **Settings** apply per chat. With a provider selected, enter its full local model ID, including any slashes. Use Auto / alias for an alias or a complete provider/model spec. The dialog shows the destination before saving.
+- **Temperature** is disabled for direct Moonshot [Kimi K3](https://platform.kimi.ai/docs/guide/kimi-k3-quickstart) and [K3.1 Pro](https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart) requests. The client omits fixed sampling parameters even for older chats. The Thinking button changes display only.
 - **Cost:** for Moonshot, the header shows the chat's cost so far and the account balance. These figures are inferred from balance readings, so read the limitations in [docs/cost-tracking.md](docs/cost-tracking.md) before relying on them.
 
 Each chat is saved as one append-only JSON Lines file. Cancelled, failed and truncated replies keep their partial text and show a warning even after reload. A crash can lose the current unsaved round. A prompt without its closing record is marked interrupted. Older chats have no recorded outcomes.

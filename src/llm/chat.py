@@ -647,12 +647,21 @@ class ChatSession:
                 schemas.append(delegate.DELEGATE.schema())
             options["tools"] = schemas
             options["tool_choice"] = "none" if final else "auto"
+        options.update(self.params)
+        if self.ref.fixed_sampling:
+            for key in (
+                "temperature",
+                "top_p",
+                "n",
+                "presence_penalty",
+                "frequency_penalty",
+            ):
+                options.pop(key, None)
         return self.client.chat.completions.create(
             model=self.model_id,
             messages=self.payload(extra),
             stream=True,
             **options,
-            **self.params,
         )
 
     # -- tools --------------------------------------------------------------
@@ -915,8 +924,20 @@ class _PartialCall:
     id: str = ""
     name: str = ""
     arguments: str = ""
-
     ambiguous: bool = False
+
+    def extend(self, fragment: Any) -> None:
+        if call_id := getattr(fragment, "id", None):
+            if self.id and self.id != call_id:
+                self.ambiguous = True
+            self.id = call_id
+        function = getattr(fragment, "function", None)
+        if name := getattr(function, "name", None):
+            if self.name and self.name != name:
+                self.ambiguous = True
+            self.name = name
+        if arguments := getattr(function, "arguments", None):
+            self.arguments += arguments
 
     def build(self) -> ToolCall:
         return ToolCall(
@@ -952,19 +973,7 @@ def _collect_tool_calls(chunk: Any, pending: dict[int, _PartialCall]) -> None:
         partial: _PartialCall = pending.setdefault(
             _index_for(pending, fragment), _PartialCall()
         )
-        if getattr(fragment, "id", None):
-            if partial.id and partial.id != fragment.id:
-                partial.ambiguous = True
-            partial.id = fragment.id
-        function: Any | None = getattr(fragment, "function", None)
-        if function is None:
-            continue
-        if getattr(function, "name", None):
-            if partial.name and partial.name != function.name:
-                partial.ambiguous = True
-            partial.name = function.name
-        if getattr(function, "arguments", None):
-            partial.arguments += function.arguments
+        partial.extend(fragment)
 
 
 def _shortened(messages: list[Message], *, keep: int) -> list[Message]:

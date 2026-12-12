@@ -220,6 +220,9 @@ def _cmd_markdown(loop: _Loop, _arg: str) -> None:
 
 
 def _cmd_temp(loop: _Loop, arg: str) -> None:
+    if loop.session.ref.fixed_sampling:
+        ui.console.print("[meta]temperature: fixed at 1 by the provider[/meta]")
+        return
     raw = arg.strip()
     if not raw:
         current = loop.session.params.get("temperature")

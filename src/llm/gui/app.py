@@ -112,18 +112,22 @@ class Hub:
             return session
 
     def reconfigure(self, stored: StoredChat, settings: Settings) -> None:
-        """Apply ``settings`` to the chat's session, or raise 400 and change nothing."""
+        """Prepare a session, persist the edit, then publish it under the chat lock."""
         with self.chat_lock(stored.id):
+            if settings == stored.settings:
+                return
             with self._lock:
                 session = self._sessions.get(stored.id)
             if session is not None:
-                _llm(lambda: apply_settings(session, self.registry, settings))
-                with self._lock:
-                    self._last_used[stored.id] = time.monotonic()
-                return
-            built = _llm(
-                lambda: build_session(self.registry, replace(stored, settings=settings))
-            )
+                built = replace(session)
+                _llm(lambda: apply_settings(built, self.registry, settings))
+            else:
+                built = _llm(
+                    lambda: build_session(
+                        self.registry, replace(stored, settings=settings)
+                    )
+                )
+            self.store.set_settings(stored.id, settings)
             with self._lock:
                 self._sessions[stored.id] = built
                 self._last_used[stored.id] = time.monotonic()
@@ -226,6 +230,10 @@ def app_state(state: State) -> dict[str, Any]:
             for p in hub.registry.sorted_providers()
         ],
         "default_model": hub.registry.default_model,
+        "profiles": {
+            name: {"spec": ref.spec, "fixed_sampling": ref.fixed_sampling}
+            for name, ref in hub.registry.model_profiles().items()
+        },
         "depths": [
             {"name": d.name, "soft": d.soft, "hard": d.hard}
             for d in depth.DEPTHS.values()
@@ -308,7 +316,6 @@ def put_settings(
             raise HTTPException(status_code=409, detail="a reply is in progress")
         settings = _settings_of(data, hub.registry)
         hub.reconfigure(stored, settings)
-        hub.store.set_settings(chat_id, settings)
 
 
 # -- replies ----------------------------------------------------------------------
@@ -447,7 +454,10 @@ def _settings_of(data: SettingsBody, registry: Registry) -> Settings:
         level = depth.parse(data.depth)
     except ValueError as exc:
         raise ClientException(detail=str(exc)) from exc
-    return Settings(model, data.system, temp, data.web, level)
+    ref = _llm(lambda: registry.resolve(model))
+    return Settings(
+        model, data.system, None if ref.fixed_sampling else temp, data.web, level
+    )
 
 
 async def _sse(run: ChatRun, after: int) -> AsyncGenerator[str]:

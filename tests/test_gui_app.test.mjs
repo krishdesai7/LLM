@@ -202,7 +202,12 @@ function makeCtx(options = {}) {
       { name: "normal", soft: 15, hard: 30 },
       { name: "research", soft: 50, hard: 100 },
     ],
+    profiles: {
+      "kimi-k3": { spec: "moonshot/kimi-k3", fixed_sampling: true },
+      "research": { spec: "moonshot/kimi-k3.1-pro", fixed_sampling: true },
+    },
     providers: [
+      { name: "openrouter", title: "OpenRouter", ready: true },
       { name: "anthropic", title: "Anthropic", ready: true },
       { name: "moonshot", title: "Moonshot", ready: true },
     ],
@@ -284,7 +289,7 @@ function makeCtx(options = {}) {
   ctx.__canceled = canceledRafs;
   ctx.__scheduled = scheduledRafs;
   return vm.runInContext(
-    "({ state, els, money, seconds, compact, describeResult, readEvents, Turn, groupOf, fillMarkdown, openChat, openSettings, saveSettings, getCanceledRafs: () => __canceled, getScheduledRafs: () => __scheduled })",
+    "({ state, els, money, seconds, compact, describeResult, readEvents, Turn, groupOf, fillMarkdown, openChat, openSettings, saveSettings, changeSettings, newChat, send, getCanceledRafs: () => __canceled, getScheduledRafs: () => __scheduled })",
     ctx,
   );
 }
@@ -464,10 +469,11 @@ test("openChat ignores stale out-of-order responses and settings preserve aliase
   gui.openSettings();
   assert.equal(gui.els.provider.value, "");
   assert.equal(gui.els.modelInput.value, "kimi-k3");
+  assert.equal(gui.els.temperature.disabled, true);
   gui.els.temperature.value = "0.15";
   await gui.saveSettings({ preventDefault() {} });
   assert.equal(gui.state.chat.settings.model, "kimi-k3");
-  assert.equal(gui.state.chat.settings.temperature, 0.15);
+  assert.equal(gui.state.chat.settings.temperature, null);
 });
 
 test("incomplete outcomes remain visible with work hidden", () => {
@@ -488,4 +494,74 @@ test("a ranked search result cannot be mistaken for a delegate report", () => {
   const rows = turn.root.querySelectorAll(".tool");
   assert.match(rows[0].querySelector(".result").textContent, /Sub-agent/);
   assert.match(rows[1].querySelector(".result").textContent, /New article/);
+});
+
+test("nested provider-local IDs and edits survive a late model list", async () => {
+  let finish;
+  const gui = makeCtx({ routes: {
+    "GET /api/models/openrouter": () => new Promise((resolve) => {
+      finish = () => resolve(jsonResp(["another"]));
+    }),
+  } });
+  await new Promise((resolve) => setImmediate(resolve));
+  const original = "openrouter/moonshotai/kimi-k3";
+  gui.state.draft.model = original;
+  gui.openSettings();
+  assert.equal(gui.els.provider.value, "openrouter");
+  assert.equal(gui.els.modelInput.value, "moonshotai/kimi-k3");
+  gui.els.temperature.value = "0.15";
+  await gui.saveSettings({ preventDefault() {} });
+  assert.equal(gui.state.draft.model, original);
+  assert.equal(gui.state.draft.temperature, 0.15);
+  gui.openSettings();
+  gui.els.modelInput.value = "moonshot/kimi-k3.1-pro";
+  finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(gui.els.modelInput.value, "moonshot/kimi-k3.1-pro");
+  await gui.saveSettings({ preventDefault() {} });
+  assert.equal(gui.state.draft.model, "openrouter/moonshot/kimi-k3.1-pro");
+});
+
+test("a delayed PUT cannot overwrite another chat or send its prompt", async () => {
+  let finish;
+  const replies = [];
+  const gui = makeCtx({ routes: {
+    "PUT /api/chats/a/settings": () => new Promise((resolve) => {
+      finish = () => resolve(jsonResp({}));
+    }),
+    "POST /api/chats/a/reply": () => { replies.push("a"); return jsonResp({}, 400); },
+    "POST /api/chats/b/reply": () => { replies.push("b"); return jsonResp({}, 400); },
+  } });
+  await new Promise((resolve) => setImmediate(resolve));
+  gui.state.chat = {id: "a", settings: {...gui.state.draft, model:"old"}};
+  const saving = gui.changeSettings({...gui.state.draft, model: "changed"});
+  gui.els.prompt.value = "question";
+  const sending = gui.send();
+  assert.deepEqual(replies, []);
+  gui.newChat();
+  gui.state.chat = {id: "b", settings: {...gui.state.draft, model:"keep"}};
+  finish();
+  await Promise.all([saving, sending]);
+  assert.equal(gui.state.chat.settings.model, "keep");
+  assert.deepEqual(replies, []);
+});
+
+test("leaving during first chat creation prevents a stale send", async () => {
+  let finish;
+  const gui = makeCtx({ routes: {
+    "POST /api/chats": () => new Promise((resolve) => {
+      finish = () => resolve(jsonResp({id: "stale"}));
+    }),
+  } });
+  await new Promise((resolve) => setImmediate(resolve));
+  gui.state.draft.model = "research";
+  gui.openSettings();
+  assert.equal(gui.els.temperature.disabled, true);
+  gui.els.dialog.close();
+  gui.els.prompt.value = "question";
+  const sending = gui.send();
+  gui.newChat();
+  finish();
+  await sending;
+  assert.equal(gui.state.chat, null);
 });

@@ -644,3 +644,44 @@ def test_hub_evicts_idle_sessions(fake_registry: Registry, store: ChatStore) -> 
         hub.session(cid)
     hub.evict_idle(max_sessions=1)
     assert len(hub._sessions) == 1
+
+
+def test_failed_settings_write_keeps_live_destination(
+    app: Litestar,
+    client: TestClient[Litestar],
+    store: ChatStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm.gui.store import Settings
+
+    chat_id = _new_chat(client)
+    hub = app.state.hub
+    original = hub.session(chat_id)
+
+    def fail(*_args: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "set_settings", fail)
+    with pytest.raises(OSError, match="disk full"):
+        hub.reconfigure(store.load(chat_id), Settings("fake/fake-2"))
+    assert hub.session(chat_id) is original
+    assert original.model_id == "fake-1"
+    assert store.load(chat_id).settings.model == "fake/fake-1"
+
+
+def test_fixed_sampling_alias_matches_effective_endpoint(
+    tmp_path: Path, store: ChatStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MOONSHOT_API_KEY", "test")
+    path = tmp_path / "config.toml"
+    path.write_text('[aliases]\nresearch="moonshot/kimi-k3.1-pro"\n')
+    registry = Registry.load(path)
+    client = _client(create_app(registry, store, LAUNCH_KEY, PORT))
+    profiles = client.get("/api/state").json()["profiles"]
+    assert profiles["research"] == {
+        "spec": "moonshot/kimi-k3.1-pro",
+        "fixed_sampling": True,
+    }
+    assert profiles["kimi-k3"]["fixed_sampling"]
+    response = client.post("/api/chats", json={"model": "research", "temperature": 0.3})
+    assert store.load(response.json()["id"]).settings.temperature is None

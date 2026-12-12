@@ -43,6 +43,9 @@ const els = {
   modelList: $("set-model-list"),
   system: $("set-system"),
   temperature: $("set-temperature"),
+  sampling: $("set-sampling"),
+  destination: $("set-destination"),
+  save: $("set-save"),
   problem: $("set-problem"),
   cancel: $("set-cancel"),
 };
@@ -56,6 +59,10 @@ const state = {
   turn: null, // Turn receiving live events for the open chat
   abort: null, // AbortController of the stream shown in this page
   sending: false, // a prompt is being sent but its stream hasn't started
+  saving: null, // settings request that must finish before sending
+  modelListToken: 0,
+  modelEdited: false,
+  editorToken: 0,
   openToken: 0, // invalidated on every chat switch/new chat so stale GETs cannot clobber the view
   armed: null, // chat id whose delete button has been clicked once
   costUntil: 0, // keep reading the balance until then (ms): billing lands minutes late
@@ -517,6 +524,10 @@ function setBusy(busy) {
 async function openChat(id) {
   const token = ++state.openToken;
   detach();
+  if (state.saving && state.chat?.id === id) {
+    await state.saving.catch(() => {}); // Always reload what made it to disk.
+    if (state.openToken !== token) return;
+  }
   let chat;
   try {
     chat = await getJSON(`/api/chats/${encodeURIComponent(id)}`);
@@ -562,15 +573,15 @@ function newChat() {
   els.prompt.focus();
 }
 
-async function createChat() {
+async function createChat(token) {
   const settings = state.draft;
   if (!settings.model) {
     openSettings("Pick a model first.");
     throw new Error("no model");
   }
   const { id } = await (await request("POST", "/api/chats", settings)).json();
+  if (state.openToken !== token) return;
   state.chat = { id, settings: { ...settings }, running: false };
-  return id;
 }
 
 async function send() {
@@ -586,9 +597,13 @@ async function send() {
 }
 
 async function sendPrompt(prompt) {
-  state.openToken += 1;
+  const view = state.openToken;
   try {
-    if (!state.chat) await createChat();
+    if (state.saving) await state.saving;
+    if (view !== state.openToken) return;
+    const token = ++state.openToken;
+    if (!state.chat) await createChat(token);
+    if (token !== state.openToken) return;
   } catch (error) {
     if (error.message !== "no model") flash(error.message);
     return;
@@ -764,13 +779,24 @@ async function refreshReddit() {
 }
 
 async function changeSettings(next) {
+  if (state.saving || (state.sending && !state.chat)) throw new Error("Wait for the current change to finish.");
   if (!state.chat) {
     state.draft = next;
     updateHeader();
     return;
   }
-  await request("PUT", `/api/chats/${encodeURIComponent(state.chat.id)}/settings`, next);
-  state.chat.settings = next;
+  const chat = state.chat;
+  const controls = [els.depth, els.web, els.settingsOpen, els.model, els.save];
+  for (const control of controls) control.disabled = true;
+  state.saving = request("PUT", `/api/chats/${encodeURIComponent(chat.id)}/settings`, next);
+  try {
+    await state.saving;
+  } finally {
+    state.saving = null;
+    for (const control of controls) control.disabled = false;
+  }
+  if (chat !== state.chat) return;
+  chat.settings = next;
   state.draft = { ...state.draft, model: next.model };
   updateHeader();
   refreshCost(); // a different provider may not report a balance
@@ -843,9 +869,10 @@ function toggleAllThinking() {
 }
 
 function openSettings(problem) {
+  state.editorToken = state.openToken;
   const settings = currentSettings();
   const [head, ...rest] = settings.model.split("/");
-  const known = state.info.providers.some((p) => p.name === head);
+  const known = rest.length > 0 && state.info.providers.some((p) => p.name === head);
   const auto = el("option", "", "Auto / alias (no prefix)");
   auto.value = "";
   els.provider.replaceChildren(
@@ -861,18 +888,36 @@ function openSettings(problem) {
   else els.provider.value = "";
   const current = known ? rest.join("/") : settings.model;
   els.system.value = settings.system ?? "";
-  els.temperature.value = settings.temperature ?? "";
+  els.temperature.value = String(settings.temperature ?? "");
   els.problem.hidden = !problem;
   els.problem.textContent = problem ?? "";
   loadModelOptions(current, { autoFill: !current });
   els.dialog.showModal();
 }
 
-// A filterable text input backed by the provider's model datalist so custom
-// model ids and aliases remain directly enterable even when a list is returned.
+function editedModel() {
+  const typed = els.modelInput.value.trim();
+  return typed && els.provider.value ? `${els.provider.value}/${typed}` : typed;
+}
+
+function showDestination() {
+  const model = editedModel();
+  const profile = state.info.profiles?.[model];
+  const fixed = Boolean(profile?.fixed_sampling);
+  els.destination.textContent = profile?.spec || model;
+  els.temperature.disabled = fixed;
+  if (fixed) els.temperature.value = "";
+  els.sampling.textContent = fixed ? "· fixed at 1 by this endpoint" : "· blank for the provider default";
+  els.modelInput.placeholder = els.provider.value ? "Model ID within provider" : "Alias or model spec";
+}
+
 async function loadModelOptions(current = "", { autoFill = false } = {}) {
+  const token = ++state.modelListToken;
   const provider = els.provider.value;
-  showModelChoice([], current, { autoFill: false });
+  state.modelEdited = false;
+  els.modelList.replaceChildren();
+  els.modelInput.value = current;
+  showDestination();
   if (!provider) return;
   let ids = [];
   try {
@@ -880,25 +925,24 @@ async function loadModelOptions(current = "", { autoFill = false } = {}) {
   } catch {
     // keep the datalist empty
   }
-  if (els.provider.value !== provider) return; // changed while loading
-  showModelChoice(ids, current, { autoFill });
-}
-
-function showModelChoice(ids, current, { autoFill = false } = {}) {
+  if (token !== state.modelListToken || els.provider.value !== provider) return;
   els.modelList.replaceChildren(...ids.map((id) => {
     const option = el("option");
     option.value = id;
     return option;
   }));
-  if (current) els.modelInput.value = current;
-  else if (autoFill && ids.length > 0) els.modelInput.value = ids[0];
-  else els.modelInput.value = "";
+  if (autoFill && !state.modelEdited && !els.modelInput.value && ids.length) {
+    els.modelInput.value = ids[0];
+    showDestination();
+  }
 }
 
 async function saveSettings(event) {
   event.preventDefault();
-  const typed = els.modelInput.value.trim();
-  const model = typed.includes("/") || !els.provider.value ? typed : `${els.provider.value}/${typed}`;
+  if (state.editorToken !== state.openToken || state.saving) return;
+  const editor = state.modelListToken;
+  const model = editedModel();
+  showDestination();
   const rawTemp = els.temperature.value.trim();
   const temperature = rawTemp === "" ? null : Number(rawTemp);
   if (temperature !== null && !Number.isFinite(temperature)) {
@@ -914,8 +958,9 @@ async function saveSettings(event) {
   }
   try {
     await changeSettings(next);
-    els.dialog.close();
+    if (editor === state.modelListToken) els.dialog.close();
   } catch (error) {
+    if (editor !== state.modelListToken) return;
     els.problem.hidden = false;
     els.problem.textContent = error.message;
   }
@@ -970,6 +1015,10 @@ els.column.addEventListener("click", (event) => {
 });
 els.model.addEventListener("click", () => openSettings());
 els.provider.addEventListener("change", () => loadModelOptions("", { autoFill: true }));
+els.modelInput.addEventListener("input", () => {
+  state.modelEdited = true;
+  showDestination();
+});
 els.form.addEventListener("submit", saveSettings);
 els.cancel.addEventListener("click", () => els.dialog.close());
 document.addEventListener("keydown", (event) => {

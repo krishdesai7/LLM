@@ -93,6 +93,17 @@ class _Entry:
         return lines
 
 
+def _batch_results(messages: Sequence[Message], start: int) -> dict[str, int | None]:
+    """Index adjacent results, leaving ambiguous IDs unpaired."""
+    results: dict[str, int | None] = {}
+    for pos in range(start, len(messages)):
+        if messages[pos].role != "tool":
+            break
+        if key := messages[pos].tool_call_id:
+            results[key] = None if key in results else pos
+    return results
+
+
 def paired_calls(messages: Sequence[Message]) -> Iterator[tuple[int, ToolCall]]:
     """Yield (result index, request) in request order, scoped to one batch.
 
@@ -103,14 +114,9 @@ def paired_calls(messages: Sequence[Message]) -> Iterator[tuple[int, ToolCall]]:
         calls = message.tool_calls
         if not calls or len({call.id for call in calls}) != len(calls):
             continue
-        results: dict[str | None, int] = {}
-        for pos in range(index + 1, len(messages)):
-            if messages[pos].role != "tool":
-                break
-            key = messages[pos].tool_call_id
-            results[key] = -1 if key in results else pos
+        results = _batch_results(messages, index + 1)
         for call in calls:
-            if (result := results.get(call.id, -1)) >= 0:
+            if (result := results.get(call.id)) is not None:
                 yield result, call
 
 

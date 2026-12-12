@@ -31,7 +31,7 @@
             title="Let the model search the web"></button>
           <select class="chip" id="depth-toggle" aria-label="Research depth" hidden></select>
           <button type="button" class="chip" id="thinking-toggle" aria-pressed="false"
-            title="Show or hide thinking, tool calls and narration (Alt+T)">Thinking</button>
+            title="Display only. Show or hide thinking, tool calls and narration (Alt+T)">Thinking</button>
           <button type="button" class="chip" id="settings-open"
             title="Model, system prompt, temperature">Settings</button>
           <button type="button" class="theme-toggle" id="theme-toggle" title="Light or dark"
@@ -71,18 +71,19 @@
         <div>
           <label for="set-model">Model</label>
           <input id="set-model" list="set-model-list" autocomplete="off"
-            placeholder="Filter or type a model or alias">
+            placeholder="Model ID within provider">
           <datalist id="set-model-list"></datalist>
         </div>
       </div>
+      <div class="aside" id="set-destination"></div>
       <label for="set-system">System prompt</label>
       <textarea id="set-system"></textarea>
-      <label for="set-temperature">Temperature <span class="aside">· blank for the provider default</span></label>
+      <label for="set-temperature">Temperature <span class="aside" id="set-sampling"></span></label>
       <input id="set-temperature" type="number" min="0" max="2" step="any">
       <div class="problem" id="set-problem" hidden></div>
       <div class="actions">
         <button type="button" id="set-cancel">Cancel</button>
-        <button type="submit" class="primary">Save</button>
+        <button type="submit" class="primary" id="set-save">Save</button>
       </div>
     </form>
   </dialog>

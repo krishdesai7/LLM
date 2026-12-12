@@ -593,3 +593,25 @@ def test_missing_ids_are_synthesized_per_call(make_session: Any) -> None:
     local = [d.call_id for d in deltas if d.kind == "tool_call"]
     assert len(set(local)) == 2
     assert local == [d.call_id for d in deltas if d.kind == "tool_result"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "fixed"),
+    [("https://api.moonshot.ai/v1/", True), ("https://proxy.example/v1", False)],
+)
+def test_only_direct_kimi_omits_fixed_options(
+    make_session: Any, endpoint: str, *, fixed: bool
+) -> None:
+    params = {
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "n": 1,
+        "frequency_penalty": 1,
+        "presence_penalty": 1,
+    }
+    session = make_session(params={**params, "reasoning_effort": "high"})
+    session.ref = ModelRef(Provider("moonshot", "KEY", endpoint), "kimi-k3.1-pro")
+    list(session.stream("go"))
+    request = calls_of(session)[0]
+    assert request["reasoning_effort"] == "high"
+    assert params.keys() & request.keys() == (set() if fixed else params.keys())

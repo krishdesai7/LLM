@@ -26,7 +26,7 @@ def build_session(registry: Registry, stored: StoredChat) -> ChatSession:
         client=client,
         system=settings.system,
         messages=list(stored.messages),
-        params=_params(settings),
+        params={} if ref.fixed_sampling else _params(settings),
         tools=tools.web_toolbox() if settings.web else None,
     )
     depth.apply(session, settings.depth)
@@ -40,11 +40,11 @@ def apply_settings(
 
     The model is opened first, so a bad one raises before anything changes.
     """
-    if settings.model != session.ref.spec:
+    if registry.resolve(settings.model) != session.ref:
         ref, client = registry.open(settings.model)
         session.switch(ref, client)
     session.system = settings.system
-    session.params = _params(settings)
+    session.params = {} if session.ref.fixed_sampling else _params(settings)
     depth.apply(session, settings.depth)
     # Keep a box that is already there: it holds the pages read and calls made.
     if not settings.web:

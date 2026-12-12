@@ -103,6 +103,9 @@ class Provider:
         return key
 
 
+_KIMI_FIXED = ("kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed")
+
+
 @dataclass(frozen=True, slots=True)
 class ModelRef:
     """A concrete model on a concrete provider."""
@@ -117,6 +120,14 @@ class ModelRef:
     @property
     def reasoning_replay(self) -> ReasoningReplay:
         return self.provider.replay_for(self.model_id)
+
+    @property
+    def fixed_sampling(self) -> bool:
+        """Direct K3 contract. A router or proxy can expose different controls."""
+        return (
+            self.provider.base_url.rstrip("/") == "https://api.moonshot.ai/v1"
+            and self.model_id in _KIMI_FIXED
+        )
 
     def __str__(self) -> str:
         return self.spec
@@ -374,6 +385,22 @@ class Registry:
             f"to {config_path()}."
         )
         raise UnknownModelError(msg)
+
+    def model_profiles(self) -> dict[str, ModelRef]:
+        """Resolve aliases and known fixed-sampling specs for the settings UI."""
+        specs = {*self.aliases, *_KIMI_FIXED}
+        for provider in self.providers.values():
+            for model in _KIMI_FIXED:
+                ref = ModelRef(provider, model)
+                if ref.fixed_sampling:
+                    specs.add(ref.spec)
+        profiles: dict[str, ModelRef] = {}
+        for spec in sorted(specs):
+            try:
+                profiles[spec] = self.resolve(spec)
+            except UnknownModelError:
+                continue  # One broken alias must not prevent opening settings.
+        return profiles
 
     # -- clients -----------------------------------------------------------
 
