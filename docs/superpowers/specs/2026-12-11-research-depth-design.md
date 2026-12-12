@@ -15,7 +15,7 @@ The user picks the depth, the same way enterprise chat apps let them choose a qu
 - A per-chat **depth**: Quick, Normal (default) or Research. It sets how many tool calls the model is expected to need and the most it may make.
 - **A soft limit, then a hard limit.** At the soft limit, the model is told it very likely has enough and should answer unless something essential is missing. At the hard limit, tools switch off and it must answer. That second part is today's behaviour at `TOOL_BUDGET`.
 - **A visible count.** The model can always see how many calls it has made and where the soft limit is, so it can plan around the limit rather than being stopped without warning.
-- **A check for searching that goes nowhere.** When several calls in a row turn up nothing new, the soft-limit nudge fires early, at any depth.
+- **A check for searching without reading.** After a run of searches with no page read in between, the model is told to read the most promising result or answer, at any depth.
 - The same control in the GUI, the terminal REPL and the CLI. The evals runner can choose a depth too.
 
 ## Non-goals
@@ -34,8 +34,9 @@ The user picks the depth, the same way enterprise chat apps let them choose a qu
 ## Approaches considered
 
 - **A. Depth only sets the hard limit.** This is the smallest change: the existing "N of 60 left" warning and final round do the rest. Rejected, because the model gets no push until it has nearly run out. Today's run would have spiralled to about call 25 of 30.
-- **B. A soft limit, then a hard limit, plus a visible count.** This fixes the general problem, but not a spiral that starts well before the soft limit.
-- **C. B, plus a check for calls that turn up nothing new.** ← **chosen.** It catches today's failure directly, at any depth, and it extends the existing failure check in `ToolBox` rather than adding a new system.
+- **B. A soft limit, then a hard limit, plus a visible count.** This fixes the general problem. At Normal, the soft limit of 15 would have stepped in close to where today's run had enough (about call 17).
+- **C. B, plus a check for calls that turn up nothing new.** This was chosen first, then dropped after a replay of today's 39 calls (`~/.local/share/llm/chats/20261211T200542-843b79.jsonl`). Every reworded search turned up a few unseen but irrelevant URLs, so it always looked like progress. Variations didn't fix it: "any new URL", "at least half new" and "at least 3 new" never fired, and "top result already seen" fired once, at call 7, before anything had been read. No signal that only counts calls can tell when the model has enough. That judgement is what the soft limit is for.
+- **B plus a "searching without reading" check.** ← **chosen.** The extra check catches a real bad habit, searching over and over without opening anything, which happened twice today. The replay shows a limit of 6 firing at calls 6, 23 and 39, and a limit of 8 firing at about 8 and 25. It's a weak signal and doesn't claim the model is done, so its wording doesn't say so. The user chose to try it and revisit it if it doesn't help.
 
 ## The design
 
@@ -63,26 +64,28 @@ Sub-agents keep their own separate allowance of `DELEGATE_BUDGET` (20). Give the
 - **The soft-limit nudge**, added once when a round crosses the soft limit: you very likely have enough to answer; answer now from what you have, unless something essential to the question is still missing, and if so, get only that. The exact wording is the builder's call, in the style of the existing notes.
 - **The reminder every 8 calls** (`REMIND_EVERY`) and **the failure check** stay as they are.
 
-### Calls that turn up nothing new
+### Searching without reading
 
-Extend `ToolBox` (in `src/llm/tools.py`), which already tracks failures per turn, so it also tracks what each call turned up:
+Extend `ToolBox` (in `src/llm/tools.py`), which already tracks failures per turn, with a count of searches since the last read:
 
-- **`web_search` is new** if any result URL hasn't appeared earlier in this turn, either in search results or as a fetched page.
-- **`fetch_url` is new** if that URL, at that offset, hasn't been read earlier in this turn. Reading further into a long page counts as progress.
-- **A failed call** counts as nothing new, and also feeds the existing failure check.
-- **`find_in_page`, `record` and `delegate`** count either way: they don't add to the run, and they don't reset it. Searching a page already read, taking notes and handing off work are part of using what was found.
+- **`web_search`** adds one to the count, whether or not it found anything. A failed search also feeds the existing failure check.
+- **A successful `fetch_url`, `find_in_page` or `record`** resets the count to zero. Reading a page, searching inside one and taking notes all mean the model is using what it found.
+- **`delegate`** leaves the count alone.
+- **A repeated call answered from memory**, like re-reading a shortened result the way `WEB_PREAMBLE` tells the model to, leaves the count alone too. (My call: the model shouldn't be nudged for following its instructions.)
 
-After **4** calls in a row with nothing new (`NOVELTY_AFTER`, the builder may tune it), a nudge is added to that result. It says what happened and works whether or not the model has found anything yet, since a run of empty searches can come before any useful find: "the last 4 calls turned up nothing you hadn't already seen. If you have enough, answer now. If not, try a genuinely different route, or answer and say what you couldn't find." (My call: the plain soft-limit wording would wrongly say "you very likely have enough" to a model that has found nothing.) Each further 4 adds it again.
+After **8** searches in a row (`SEARCH_STREAK`, the builder may tune it), a note is added to that result: you've run 8 searches without reading a page. Read the most promising result you already have, or answer from what you've found and say what you couldn't find. Each further 8 adds it again. The note counts as an event (`"searching"` or similar) in `events`, so it shows in the end-of-turn notice and the eval reports alongside `stalled` and the others.
 
-The "seen" set belongs to the agent making the calls: the parent and each sub-agent keep their own, even though they share the page cache and the failure memory. A page a sub-agent read is new to the parent if the parent fetches it. (My call: otherwise a parent that delegated could get the nudge on its very first own call.) A new result resets the run. The nudge counts as an event (`"unproductive"` or similar) in `events`, so it shows in the end-of-turn notice and the eval reports alongside `stalled` and the others.
+Each agent keeps its own count. The parent and each sub-agent count separately, even though they share the page cache and the failure memory.
 
-If the model already got the soft-limit nudge this turn, the novelty nudge still fires: they're separate signals. If both would fire on the same round, add one note, not two.
+If this note and the soft-limit nudge fall on the same round, add both: they say different things.
+
+Sub-agents get no depth line in their system prompt. It states their own soft and hard limits instead (12 and 20), so a sub-agent of a Research chat isn't told to use sub-agents it doesn't have. (My call.)
 
 ### Where the user picks it
 
 - **GUI:** a chip next to Web that cycles Quick → Normal → Research, shown only while Web is on. The chat's `Settings` (`src/llm/gui/store.py`) gets `depth: "quick" | "normal" | "research"`, defaulting to `"normal"`. It's saved and changed the same way `web` is, so settings changed mid-chat apply from the next message. The header looks like this:
 
-    ```
+    ```text
     [● Web] [Depth: Normal] [Thinking] [Settings] [◐]
     ```
 
@@ -100,8 +103,9 @@ If the model already got the soft-limit nudge this turn, the novelty nudge still
 
 ## What's left to the builder
 
-- The exact wording of the count, the soft-limit nudge, the novelty nudge and the per-depth prompt lines.
+- The exact wording of the count, the soft-limit nudge, the searching note and the per-depth prompt lines.
 - Whether the depth table lives in its own module or in `chat.py`.
-- How URLs are pulled out of `web_search` output for the novelty check, whether parsed from the formatted result or recorded by the search tool as it formats them. The second is likely cleaner.
+- How `ToolBox` tells a call answered from memory apart from a real one. It already logs those as `refused`.
+- Whether today's run becomes an eval task, so changes to the check can be measured against the real failure.
 - The sub-agent soft limit, and the soft limit used with an explicit `--budget` in evals.
 - Tests for each piece, following the patterns in `tests/test_chat.py` and the tool tests.
