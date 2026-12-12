@@ -54,7 +54,7 @@ DEPTHS: Final[dict[DepthName, Depth]] = {
         hard=100,
         delegates=8,
         guidance="Depth: research. Be thorough and cover every part of the "
-        "question; hand independent items to sub-agents.",
+        "question. Reconcile conflicts and name remaining gaps.",
     ),
 }
 

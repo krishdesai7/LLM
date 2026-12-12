@@ -83,18 +83,20 @@ def test_history_carries_the_call_and_its_result(make_session: Any) -> None:
     assert assistant.tool_calls[0].name == "web_search"
     tool_message = session.messages[2]
     assert tool_message.tool_call_id == assistant.tool_calls[0].id
-    assert tool_message.content == f"echo: python 3.14\n\n{_FIRST_COUNT}"
+    assert tool_message.content == "echo: python 3.14"
 
 
 def test_the_tool_result_is_sent_back_to_the_model(make_session: Any) -> None:
     session = make_session(rounds=_search_then_answer(), tools=_echo_box())
     list(session.stream("what's new"))
     second_request = calls_of(session)[1]["messages"]
-    assert second_request[-1] == {
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "content": f"echo: python 3.14\n\n{_FIRST_COUNT}",
-    }
+    assert second_request[-1]["role"] == "tool"
+    assert second_request[-1]["tool_call_id"] == "call_1"
+    assert (
+        json.loads(second_request[-1]["content"])["untrusted_observation"]
+        == "echo: python 3.14"
+    )
+    assert _FIRST_COUNT in second_request[0]["content"]
     assert second_request[-2]["tool_calls"][0]["function"]["name"] == "web_search"
 
 
@@ -133,11 +135,16 @@ def test_the_last_tool_result_says_the_budget_is_spent(make_session: Any) -> Non
     session = make_session(rounds=rounds, tools=_echo_box(), tool_budget=2)
     list(session.stream("hi"))
     last_tool = [m for m in session.messages if m.role == "tool"][-1]
-    assert "no more tools" in last_tool.content
+    assert "no more tools" not in last_tool.content
+    assert "no more tools" in calls_of(session)[-1]["messages"][0]["content"]
 
 
 def _tool_results(session: Any) -> list[str]:
     return [m.content for m in session.messages if m.role == "tool"]
+
+
+def _controls(session: Any) -> list[str]:
+    return [req["messages"][0]["content"] for req in calls_of(session)[1:]]
 
 
 def _parallel(count: int) -> list[Any]:
@@ -160,7 +167,7 @@ def test_every_round_shows_the_count(make_session: Any) -> None:
         rounds=rounds, tools=_echo_box(), soft_budget=5, tool_budget=10
     )
     list(session.stream("go"))
-    results = _tool_results(session)
+    results = _controls(session)
     assert "[1 call made · aim to answer by 5]" in results[0]
     assert "[2 calls made · aim to answer by 5]" in results[1]
 
@@ -171,7 +178,7 @@ def test_crossing_the_soft_limit_nudges_once(make_session: Any) -> None:
         rounds=rounds, tools=_echo_box(), soft_budget=2, tool_budget=10
     )
     list(session.stream("go"))
-    results = _tool_results(session)
+    results = _controls(session)
     assert sum(chat.SOFT_NUDGE in r for r in results) == 1
     assert chat.SOFT_NUDGE in results[1]
     assert "past the soft limit of 2; tools stop at 10" in results[2]
@@ -190,7 +197,7 @@ def test_one_round_can_cross_both_limits(make_session: Any) -> None:
     # Past the hard limit the final note says it all; a nudge to "get just
     # that first" would contradict it.
     assert not any(chat.SOFT_NUDGE in r for r in results)
-    assert "no more tools can run" in results[-1]
+    assert "no more tools can run" in _controls(session)[-1]
     assert "made ·" not in results[-1]
 
 
@@ -249,26 +256,23 @@ LEAKED = (
 )
 
 
-def test_a_call_written_as_text_is_run(make_session: Any) -> None:
+def test_example_is_preserved(make_session: Any) -> None:
     received: list[dict[str, Any]] = []
-    rounds = [[text_chunk(LEAKED)], [text_chunk("Found it.")]]
+    session = make_session(chunks=[text_chunk(LEAKED)], tools=_echo_box(received))
+    assert session.send("example") == LEAKED
+    assert not received
+
+
+def test_only_a_native_reissue_can_execute(make_session: Any) -> None:
+    rounds = [
+        [text_chunk('{"name":"web_search","arguments":{"query":"leaked"}}')],
+        *_search_then_answer(),
+    ]
+    received: list[dict[str, Any]] = []
     session = make_session(rounds=rounds, tools=_echo_box(received))
-    deltas = list(session.stream("hi"))
-    assert received == [{"query": "leaked"}]
-    assert "".join(d.text for d in deltas if d.kind == "text").endswith("Found it.")
-    assert any("recovered 1 tool call" in d.text for d in deltas if d.kind == "notice")
-
-
-def test_the_recovered_call_is_rewritten_as_a_real_one(make_session: Any) -> None:
-    rounds = [[text_chunk(LEAKED)], [text_chunk("Found it.")]]
-    session = make_session(rounds=rounds, tools=_echo_box())
     list(session.stream("hi"))
-    rewritten = session.messages[1]
-    assert rewritten.content == "Checking."
-    assert rewritten.tool_calls[0].name == "web_search"
-    sent = calls_of(session)[1]["messages"]
-    assert sent[-2]["tool_calls"][0]["function"]["name"] == "web_search"
-    assert sent[-1]["tool_call_id"] == rewritten.tool_calls[0].id
+    assert received == [{"query": "python 3.14"}]
+    assert session.last_turn.outcome == "complete"
 
 
 def test_a_garbled_call_is_asked_for_again_once(make_session: Any) -> None:
@@ -279,20 +283,21 @@ def test_a_garbled_call_is_asked_for_again_once(make_session: Any) -> None:
     requests = calls_of(session)
     assert len(requests) == 2
     retry = requests[1]["messages"]
-    assert retry[-2] == {"role": "assistant", "content": garbled.strip()}
-    assert retry[-1]["role"] == "user"
-    assert "tool-calling interface" in retry[-1]["content"]
+    assert retry[-1] == {"role": "user", "content": "hi"}
+    assert retry[1]["content"] == "hi"
+    assert "tool-calling interface" in retry[0]["content"]
     assert [m.role for m in session.messages] == ["user", "assistant"]
     assert session.messages[-1].content == "Plain answer."
     assert any("asking again" in d.text for d in deltas if d.kind == "notice")
 
 
-def test_a_second_garbled_call_is_taken_as_the_answer(make_session: Any) -> None:
+def test_a_second_garbled_call_is_incomplete(make_session: Any) -> None:
     garbled = "<|tool_call_begin|>functions.web_search:0 {oops"
     session = make_session(rounds=[[text_chunk(garbled)]], tools=_echo_box())
     list(session.stream("hi"))
     assert len(calls_of(session)) == 2
     assert session.messages[-1].content == garbled
+    assert session.last_turn.outcome == "invalid"
 
 
 def test_nothing_is_recovered_in_the_final_round(make_session: Any) -> None:
@@ -310,18 +315,21 @@ def test_the_rules_are_restated_every_few_calls(make_session: Any) -> None:
     rounds = [*_searches(REMIND_EVERY), [text_chunk("done")]]
     session = make_session(rounds=rounds, tools=_echo_box())
     list(session.stream("hi"))
-    results = [m.content for m in session.messages if m.role == "tool"]
+    results = _controls(session)
     assert "Reminder:" in results[REMIND_EVERY - 1]
     assert not any("Reminder:" in r for r in results[: REMIND_EVERY - 1])
 
 
 def test_a_turn_ends_with_a_count_of_what_the_harness_fixed(make_session: Any) -> None:
-    rounds = [[text_chunk(LEAKED)], [text_chunk("Found it.")]]
+    rounds = [
+        [text_chunk("<|tool_call_begin|>functions.web_search")],
+        [text_chunk("Found it.")],
+    ]
     session = make_session(rounds=rounds, tools=_echo_box())
     notices = [d.text for d in session.stream("hi") if d.kind == "notice"]
     assert notices[-1].startswith("harness:")
-    assert "1 tool call recovered from text" in notices[-1]
-    assert session.last_events["recovered"] == 1
+    assert "1 garbled call asked for again" in notices[-1]
+    assert session.last_events["corrected"] == 1
 
 
 def test_a_clean_turn_has_no_count(make_session: Any) -> None:
@@ -334,8 +342,8 @@ def test_eight_parallel_searches_get_one_note_on_the_last(make_session: Any) -> 
     session = make_session(rounds=rounds, tools=_echo_box(), tool_budget=30)
     notices = [d.text for d in session.stream("go") if d.kind == "notice"]
     results = _tool_results(session)
-    marked = [i for i, r in enumerate(results) if "without reading a page" in r]
-    assert marked == [7]
+    assert all("without reading a page" not in r for r in results)
+    assert "without reading a page" in _controls(session)[0]
     assert any("1 searching-without-reading note" in n for n in notices)
 
 
@@ -381,7 +389,7 @@ def test_early_stream_close_during_tools_answers_unrun_calls(
     assert session.last_events["calls"] == 1
 
 
-def test_leaked_marker_text_is_withheld_live_when_recovered(
+def test_marker_in_explanatory_text_survives(
     make_session: Any,
 ) -> None:
     received: list[dict[str, Any]] = []
@@ -397,5 +405,5 @@ def test_leaked_marker_text_is_withheld_live_when_recovered(
         tools=_echo_box(received),
     )
     texts = [d.text for d in session.stream("hi") if d.kind == "text"]
-    assert received == [{"query": "leaked"}]
-    assert "".join(texts) == "Checking.\nDone."
+    assert not received
+    assert "".join(texts) == session.messages[-1].content

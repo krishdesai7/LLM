@@ -98,7 +98,7 @@ GIVE_UP = (
     "Reddit can't be read for the rest of this conversation. Don't try to reach "
     "it another way (other Reddit URLs, public Redlib instances, archives or "
     "caches). In your reply, tell the user that Reddit couldn't be read and "
-    "quote this error, along with anything you already found elsewhere."
+    "summarize the access limitation alongside any independent evidence."
 )
 #: Private clock so tests can skip waits without patching `time.sleep` globally.
 _sleep = time.sleep

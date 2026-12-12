@@ -197,7 +197,11 @@ def _researched(*sizes: int) -> list[Message]:
 
 
 def _sent_tools(session: Any) -> list[str]:
-    return [m["content"] for m in session.payload() if m["role"] == "tool"]
+    return [
+        json.loads(m["content"])["untrusted_observation"]
+        for m in session.payload()
+        if m["role"] == "tool"
+    ]
 
 
 def test_old_long_results_are_shortened_in_what_is_sent(make_session: Any) -> None:
@@ -325,7 +329,7 @@ def test_notes_ride_on_the_last_message_sent(make_session: Any) -> None:
     ]
     sent = session.payload()
     assert sent[-1]["role"] == "tool"
-    assert sent[-1]["content"].startswith("Recorded.\n\n[Your research notes")
+    assert json.loads(sent[-1]["content"])["untrusted_observation"] == "Recorded."
     assert "Via Carota [done]" in sent[-1]["content"]
     assert session.messages[-1].content == "Recorded."
 
@@ -338,7 +342,11 @@ def test_notes_carry_into_the_next_question(make_session: Any) -> None:
         Message("assistant", "Here's what I found."),
         Message("user", "and vegan options?"),
     ]
-    assert "Rubirosa [to do]" in session.payload()[-1]["content"]
+    assert session.payload()[-1]["content"] == "and vegan options?"
+    assert (
+        "Rubirosa [to do]"
+        in json.loads(session.payload()[-3]["content"])["untrusted_notes"]
+    )
 
 
 def test_without_notes_nothing_is_added(make_session: Any) -> None:

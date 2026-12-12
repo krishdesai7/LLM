@@ -20,6 +20,7 @@ from openai import OpenAIError
 from .. import reddit
 from ..chat import Message, Outcome, TurnState
 from ..registry import LLMError
+from ..trace import Trace
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -155,6 +156,9 @@ class ChatRun:
         try:
             if self._startup_error is not None:
                 raise self._startup_error
+            session.trace = Trace(
+                lambda event: self.store.append_trace(self.chat_id, event)
+            )
             with (
                 reddit.cancel_on(self._cancel),
                 closing(session.stream(self.prompt, turn=self.turn)) as stream,
@@ -197,6 +201,7 @@ class ChatRun:
                 }
             )
         finally:
+            session.trace = Trace()
             self._finish(persisted)
 
     def _finish(self, persisted: int) -> None:

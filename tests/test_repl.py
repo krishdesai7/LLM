@@ -230,7 +230,7 @@ def test_web_toggle_preserves_toolbox_and_clear_resets_it(
     box = web_toolbox()
     assert box._pages is not None
     assert box._pages.text("https://cached.example/") == "cached text"
-    box._memory.blocks["cached.example"] = [1]
+    box._memory.blocks["cached.example"] = {"route": (1, 10.0)}
     session = make_session(tools=box)
 
     drive(["hi", "/web", "hi", "/web", "hi"], session)
@@ -240,7 +240,7 @@ def test_web_toggle_preserves_toolbox_and_clear_resets_it(
     assert "tools" in sent[2]
     assert session.tools is box
     assert box._pages.has("https://cached.example/")
-    assert box._memory.blocks == {"cached.example": [1]}
+    assert box._memory.blocks == {"cached.example": {"route": (1, 10.0)}}
 
     drive(["/web", "/clear", "/web"], session)
     assert session.tools is box

@@ -63,3 +63,20 @@ session.tools = ToolBox([*web_toolbox().tools, clock])
 `ToolBox.call` never raises. A failing tool returns its error as text, so the model can recover instead of the turn dying.
 
 For how the web tool loop behaves, see [web-access.md](web-access.md). For the GUI's cost meter, see [cost-tracking.md](cost-tracking.md).
+
+## Run traces
+
+The GUI appends version 1 records with `type: "trace"` to the chat JSONL file. Conversation loading skips these records. Eval results embed the events in each run's `trace` and retain the parent's arguments and results in `observations`. Treat the files as private conversation data. For a compact GUI timeline, run
+
+```shell
+jq -c 'select(.type == "trace") | {run, parent, event, at, round, call, tool, decision, reason, outcome}' chat.jsonl
+```
+
+Group by `run`. A worker start's `parent` points to the delegating action's local call ID. Times in `at` are elapsed seconds from the shared trace origin.
+
+- `start` records UTC time, code and lock hashes, SDK version, model, objective hash, reasoning replay mode and budgets.
+- Pair `request` and `completion` by round. Inspect the transient control, ordered role and message hashes, shortening markers, schema hash and selected generation settings. A completion records provider identifiers, time to first chunk, duration, finish reason and token usage when reported. Missing usage is unknown.
+- Match `action` to a tool call by local ID. Compare argument and result hashes, elapsed time, admission and policy decision. Admission counts against the turn limit even when a cache or cooldown saves a network request.
+- `end` records the outcome, counters, worker outcomes and final message and draft hashes. A process crash can leave the timeline open.
+
+These events reconstruct observable control flow. Hashes allow comparison against retained messages but cannot restore discarded drafts, worker page bodies or a byte-identical provider request. For experiments keep the suite, code revision and matching recordings. Eval results are checkpointed after each attempt. Check recording misses and distinguish simulated retrieval time from elapsed replay time before comparing runs.

@@ -21,6 +21,7 @@ import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from contextvars import copy_context
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
@@ -67,12 +68,13 @@ SUBAGENT_PROMPT: Final[str] = (
 #: Added to the parent's preamble while delegating is on.
 GUIDANCE: Final[str] = (
     "For a question with many independent items that each need several "
-    "calls (each restaurant's menu and reviews, say), hand items to delegate. "
+    "calls, consider handing items to delegate. "
     "Each runs as a sub-agent with a fresh context, several at once, and "
     "reports back with its sources; with an item named, the outcome goes "
     "straight into your notes. A sub-agent sees nothing of this conversation, "
     "so give it a self-contained task with what you already know (the name, "
-    "the city, a URL). You can start up to {max} per turn. Do quick items "
+    "scope, user constraints, required evidence and URLs). "
+    "You can start up to {max} per turn. Do quick items "
     "yourself."
 )
 
@@ -91,9 +93,7 @@ DELEGATE: Final[Tool] = Tool(
             "task": {
                 "type": "string",
                 "description": (
-                    "What to find out, with everything needed to do it, e.g. "
-                    "'Find which pastas on Via Carota's current dinner menu "
-                    "(West Village, NYC; viacarota.com) are vegetarian.'"
+                    "Self-contained question, constraints and sources to check."
                 ),
             },
             "item": {
@@ -167,7 +167,7 @@ def run_all(
     try:
         for job in jobs:
             parent.last_turn.workers[job[0].local_id] = Outcome.INTERRUPTED
-            pool.submit(_work, parent, job, updates, stop)
+            pool.submit(copy_context().run, _work, parent, job, updates, stop)
         remaining = len(jobs)
         while remaining:
             kind, payload = updates.get()
@@ -230,6 +230,7 @@ def _work(
 
     call, task, item, label = job
     child = spawn(parent)
+    child.parent_call_id = call.local_id
     try:
         with reddit.cancel_on(stop), closing(child.stream(task)) as stream:
             for delta in stream:

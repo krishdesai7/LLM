@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -10,14 +11,16 @@ import tomllib
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
+from uuid import uuid4
 
 from rich.table import Table
 
 from .. import depth as depths
 from ..chat import ChatSession, Outcome
-from ..ledger import Ledger
+from ..ledger import Ledger, paired_calls
 from ..tools import web_toolbox
+from ..trace import Trace, digest
 from .cassette import Cassette, Mode, SuiteError
 
 if TYPE_CHECKING:
@@ -102,6 +105,13 @@ class Run:
     finished_items: int = 0
     error: str = ""
     transcript: str = ""
+    trace: list[dict[str, Any]] = field(default_factory=list)
+    fixture: str = ""
+    environment: str = ""
+    misses: int = 0
+    simulated_seconds: float = 0.0
+    task_hash: str = ""
+    observations: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def interventions(self) -> int:
@@ -178,7 +188,7 @@ def _task(raw: Any, path: Path) -> Task:
         raise SuiteError(msg)
     return Task(
         id=task_id,
-        prompt=" ".join(raw_prompt.split()),
+        prompt=raw_prompt,
         expect=[_check(c, task_id, path) for c in expect],
         forbid=[_check(c, task_id, path) for c in forbid],
         notes=" ".join(notes.split()),
@@ -220,6 +230,20 @@ def score(task: Task, answer: str) -> Score:
 # -- running --------------------------------------------------------------------
 
 
+def _limits(
+    session: ChatSession, depth: depths.DepthName, budget: int | None, delegates: bool
+) -> None:
+    depths.apply(session, depth)
+    if budget is not None:  # explicit budget sets hard limit, with half as soft
+        if budget < 0:
+            msg = f"budget must be non-negative, got {budget}"
+            raise SuiteError(msg)
+        session.tool_budget = budget
+        session.soft_budget = min(budget, max(1, budget // 2))
+    if not delegates:
+        session.max_delegates = 0
+
+
 def run_task(
     task: Task,
     ref: ModelRef,
@@ -230,6 +254,10 @@ def run_task(
     depth: depths.DepthName = depths.DEFAULT,
     budget: int | None = None,
     delegates: bool = True,
+    review: Literal["current", "neutral", "hard"] = "current",
+    effort: str | None = None,
+    max_tokens: int | None = None,
+    max_rounds: int | None = None,
 ) -> Run:
     """Run ``task`` once on ``ref``, with the web recorded under ``cassettes``.
 
@@ -237,15 +265,15 @@ def run_task(
     recorded on it.
     """
     session = ChatSession(ref=ref, client=client, tools=web_toolbox())
-    depths.apply(session, depth)
-    if budget is not None:  # explicit budget sets hard limit, with half as soft
-        if budget < 0:
-            msg = f"budget must be non-negative, got {budget}"
-            raise SuiteError(msg)
-        session.tool_budget = budget
-        session.soft_budget = min(budget, max(1, budget // 2))
-    if not delegates:
-        session.max_delegates = 0
+    trace: list[dict[str, Any]] = []
+    session.trace = Trace(trace.append)
+    session.review = review
+    session.max_rounds = max_rounds
+    if effort:
+        session.params["reasoning_effort"] = effort
+    if max_tokens:
+        session.params["max_tokens"] = max_tokens
+    _limits(session, depth, budget, delegates)
     task_id = _validate_task_id(task.id)
     cassette_path = cassettes / f"{task_id}.json"
     if not cassette_path.resolve().is_relative_to(cassettes.resolve()):
@@ -253,7 +281,7 @@ def run_task(
         raise SuiteError(msg)
     started = time.monotonic()
     error = ""
-    with Cassette(cassette_path, mode=mode):
+    with Cassette(cassette_path, mode=mode) as cassette:
         try:
             for _ in session.stream(task.prompt):
                 pass
@@ -300,6 +328,21 @@ def run_task(
         finished_items=finished,
         error=error,
         transcript=session.transcript(),
+        trace=trace,
+        fixture=cassette.fingerprint,
+        environment=mode,
+        misses=cassette.misses,
+        simulated_seconds=cassette.simulated_seconds,
+        task_hash=digest(asdict(task)),
+        observations=[
+            {
+                "call": call.local_id,
+                "name": call.name,
+                "arguments": call.arguments,
+                "result": session.messages[i].content,
+            }
+            for i, call in paired_calls(session.messages)
+        ],
     )
 
 
@@ -314,24 +357,32 @@ def _state() -> Path:
 
 def cassette_dir(suite: Path) -> Path:
     """Where a suite's recordings live: one file per task."""
-    return _state() / "cassettes" / suite.stem
+    return _state() / "cassettes" / f"{suite.stem}-{_suite_hash(suite)[:12]}"
 
 
 def results_dir() -> Path:
     return _state() / "runs"
 
 
-def save(runs: Sequence[Run], suite: Path) -> Path:
+def _suite_hash(suite: Path) -> str:
+    return hashlib.sha256(suite.read_bytes()).hexdigest()
+
+
+def save(runs: Sequence[Run], suite: Path, *, destination: Path | None = None) -> Path:
     """Write ``runs`` (answers and transcripts included) to a new results file."""
     stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%SZ")
-    path = results_dir() / f"{stamp}-{suite.stem}.json"
+    path = destination or results_dir() / f"{stamp}-{suite.stem}-{uuid4().hex}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "suite": str(suite),
+        "version": 1,
+        "suite_hash": _suite_hash(suite),
         "created": stamp,
         "runs": [r.as_dict() for r in runs],
     }
-    path.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = path.with_suffix(".partial")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
     return path
 
 
@@ -383,7 +434,7 @@ def _totals_table(runs: Sequence[Run]) -> Table:
     totals = Table(title="By model", title_justify="left")
     for column in (
         "model",
-        "coverage",
+        "pattern hits",
         "if answered",
         "answered",
         "wrong",

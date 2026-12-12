@@ -10,16 +10,20 @@ first model blocks every model.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
+import time
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
 from .. import web
 from ..registry import LLMError
 
 if TYPE_CHECKING:
     from _thread import lock
+    from contextvars import Token
     from pathlib import Path
     from types import TracebackType
     from typing import Any, Self
@@ -47,11 +51,25 @@ class Cassette:
         self._changed = False
         # Sub-agents read from their own threads.
         self._lock: lock = threading.Lock()
-        self._outer: web.Network | None = None
+        self._token: Token[Network | None] | None = None
+        self._cursor: dict[tuple[str, str], int] = {}
+        self._gates: dict[tuple[str, str], threading.Lock] = {}
+        self.misses = 0
+        self.simulated_seconds = 0.0
+
+    @property
+    def fingerprint(self) -> str:
+        return hashlib.sha256(
+            json.dumps(self._entries, sort_keys=True).encode()
+        ).hexdigest()
 
     def __enter__(self) -> Self:
         # A fresh recording replaces the old one even if it ends up empty.
-        self._changed: bool = self.mode == "record"
+        self._entries = {"read": {}, "search": {}}
+        self._cursor.clear()
+        self.misses = 0
+        self.simulated_seconds = 0.0
+        self._changed = self.mode == "record"
         if self.mode != "record" and self.path.is_file():
             saved: dict[str, Any] = _load_cassette(self.path)
             for kind in self._entries:
@@ -61,8 +79,7 @@ class Cassette:
                     raise SuiteError(msg)
                 self._entries[kind].update(section)
         network: web.Network = self
-        self._outer: Network | None = web.recorder
-        web.recorder = network
+        self._token = web.recorder.set(network)
         return self
 
     def __exit__(
@@ -71,7 +88,8 @@ class Cassette:
         _value: BaseException | None,
         _traceback: TracebackType | None,
     ) -> None:
-        web.recorder = self._outer
+        if self._token is not None:
+            web.recorder.reset(self._token)
         if self._changed:
             self._save()
 
@@ -79,13 +97,11 @@ class Cassette:
 
     def read(self, url: str) -> str:
         key: str = web.normalize_url(url)
-        entry: dict[str, Any] | None = self._replay("read", key)
+        entry = self._obtain("read", key, lambda: {"text": web.live_read(url)})
         if entry is None:
-            if self.mode == "offline":
-                raise web.FetchError(
-                    "unreachable", url, detail="not in the recording (offline run)"
-                )
-            entry = self._live("read", key, fetch=lambda: {"text": web.live_read(url)})
+            raise web.FetchError(
+                "unreachable", url, detail="not in the recording (offline run)"
+            )
         if "error" in entry:
             raise _error(recorded=entry["error"])
         return entry["text"]
@@ -94,48 +110,73 @@ class Cassette:
         self, query: str, *, count: int = web.DEFAULT_RESULTS
     ) -> list[web.Result]:
         key: str = f"{' '.join(query.casefold().split())}|{count}"
-        entry: dict[str, Any] | None = self._replay("search", key)
+        entry = self._obtain(
+            "search",
+            key,
+            lambda: {
+                "results": [asdict(r) for r in web.live_search(query, count=count)]
+            },
+        )
         if entry is None:
-            if self.mode == "offline":
-                msg: str = f"search for {query!r} is not in the recording (offline run)"
-                raise web.WebError(msg)
-            entry = self._live(
-                "search",
-                key,
-                fetch=lambda: {
-                    "results": [
-                        asdict(obj=r) for r in web.live_search(query, count=count)
-                    ]
-                },
-            )
+            msg = "search is not in the recording (offline run)"
+            raise web.RecordingMissError(msg)
         if "error" in entry:
             raise _error(recorded=entry["error"])
         return [web.Result(**result) for result in entry["results"]]
 
     # -- bookkeeping ----------------------------------------------------------------
 
-    def _replay(self, kind: str, key: str) -> dict[str, Any] | None:
+    def _obtain(self, kind: str, key: str, fetch: Any) -> dict[str, Any] | None:
+        identity = kind, key
         with self._lock:
-            return self._entries[kind].get(key)
+            gate = self._gates.setdefault(identity, threading.Lock())
+        with gate:
+            raw = self._entries[kind].get(key, [])
+            sequence = raw if isinstance(raw, list) else [raw]
+            index = self._cursor.get(identity, 0)
+            self._cursor[identity] = index + 1
+            if index < len(sequence):
+                return self._play(sequence[index])
+            if sequence:
+                last = sequence[-1]
+                if self.mode == "offline" or not _transient(last):
+                    return self._play(last)
+            if self.mode == "offline":
+                with self._lock:
+                    self.misses += 1
+                return None
+            start = time.monotonic()
+            try:
+                entry: dict[str, Any] = fetch()
+            except web.WebError as exc:
+                entry = {"error": _recorded(exc)}
+            entry["seconds"] = time.monotonic() - start
+            with self._lock:
+                self._entries[kind][key] = [*sequence, entry]
+                self._changed = True
+            return entry
 
-    def _live(self, kind: str, key: str, fetch: Any) -> dict[str, Any]:
-        """Fetch live and record the outcome, an error included."""
-        try:
-            entry = fetch()
-        except web.WebError as exc:
-            entry: dict[str, dict[str, Any]] = {"error": _recorded(exc)}
+    def _play(self, entry: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            self._entries[kind][key] = entry
-            self._changed = True
+            self.simulated_seconds += entry.get("seconds", 0.0)
         return entry
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        partial: Path = self.path.with_suffix(suffix=".json.partial")
+        partial: Path = self.path.with_suffix(suffix=f".{uuid4().hex}.partial")
         with self._lock:
-            text: str = json.dumps(obj=self._entries, ensure_ascii=False, indent=1)
+            text: str = json.dumps(
+                obj={"version": 2, **self._entries}, ensure_ascii=False, indent=1
+            )
         partial.write_text(data=text, encoding="utf-8")
         partial.replace(target=self.path)
+
+
+def _transient(entry: dict[str, Any]) -> bool:
+    if "error" not in entry:
+        return False
+    error = _error(entry["error"])
+    return isinstance(error, web.FetchError) and error.retryable
 
 
 def _recorded(exc: web.WebError) -> dict[str, Any]:

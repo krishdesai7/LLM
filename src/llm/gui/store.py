@@ -121,6 +121,9 @@ class ChatStore:
     def append_message(self, chat_id: str, message: Message) -> None:
         self._append(chat_id, _message_to_dict(message))
 
+    def append_trace(self, chat_id: str, event: dict[str, Any]) -> None:
+        self._append(chat_id, {"type": "trace", **event})
+
     def finish_turn(self, chat_id: str, turn: TurnState) -> None:
         self._append(
             chat_id,

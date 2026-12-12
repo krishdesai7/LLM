@@ -181,8 +181,8 @@ What to expect:
 - How many tool calls a turn makes depends on its depth: Quick, Normal (the default) or Research. The model is nudged to answer at a soft limit, and must answer at a hard one. See [the turn budget](docs/web-access.md#turn-budget).
 - Pages are read 6,000 characters at a time (25,000 for Reddit threads). Responses are capped at 2 MB.
 - `fetch_url` refuses non-public addresses (loopback, private ranges, link-local, cloud metadata), including on redirects.
-- A site behind a serious bot check comes back as blocked. After two blocks, that site isn't fetched again in the conversation.
-- If the harness had to step in during a turn (tool calls recovered from text, failed calls, no-progress warnings), the turn ends with a count such as `harness: 2 tool calls recovered from text, 1 no-progress warning`.
+- Two distinct blocked paths pause new fetches from that site for two minutes. Fetching and searching the same page share a retry budget.
+- Only native tool calls execute. The turn summary counts interventions such as failed calls and no-progress warnings.
 
 For how the loop, research notes and sub-agents work, see [docs/web-access.md](docs/web-access.md).
 
@@ -282,14 +282,18 @@ The built-in suite's task ids are `python-releases`, `package-licenses`, `teapot
 
 **The web is recorded.** Every page and search goes through a recording for each task. The first run of a task records what it reads. Later runs replay what's recorded and record anything new. That way, models visiting the same pages see the same thing, blocks and errors included, while a model that explores further still can.
 
-Each run reports:
+Recordings live under a suite name with a 12-character content hash. After upgrading, copy older recordings into the matching directory only if you have checked that the suite and task IDs still describe the same requests. Version 1 files remain readable. New recordings preserve ordered transient failures and recovery. `--offline` freezes web retrieval only. Model requests can still incur charges.
 
-- coverage (the share of checks met) and wrong claims
+See the [paired Moonshot pilot](docs/research-pilot.md) for a scored synthetic comparison and [run traces](docs/development.md#run-traces) for the event format.
+
+Each run reports
+
+- pattern hits and matches for forbidden patterns. A pattern alone cannot verify attribution or detect negation
 - tool calls made and failed, and how often the harness had to step in
 - sub-agents, and notes items finished out of the total
 - tokens and time
 
-Each model gets coverage over all tasks with checks and separately over those it answered. Incomplete replies count as zero coverage on checked tasks. A stopped worker can still lead to a valid parent answer. The saved JSON includes the parent outcome, worker outcomes, any incomplete draft, the graded answer and the transcript. The command prints the file's path.
+Each model gets pattern hit rates (saved as `coverage`) over all tasks with checks and separately over those it answered. Incomplete replies count as zero coverage on checked tasks. A stopped worker can still lead to a valid parent answer. The saved JSON includes the parent outcome, worker outcomes, any incomplete draft, the graded answer and the transcript. The command prints the file's path.
 
 ## Config
 
@@ -346,7 +350,7 @@ Aliases appear at the top of the picker. Custom providers behave exactly like th
 | Typed-input history | `$XDG_STATE_HOME/llm/history` (`~/.local/state/llm/history`)                      |
 | GUI chats           | `$XDG_DATA_HOME/llm/chats/` (`~/.local/share/llm/chats/`)                         |
 | Cost meter          | `$XDG_DATA_HOME/llm/chats/meter.json` (`~/.local/share/llm/chats/meter.json`)     |
-| Eval recordings     | `$XDG_STATE_HOME/llm/evals/cassettes/<suite>/` (`~/.local/state/llm/evals/…`)     |
+| Eval recordings     | `$XDG_STATE_HOME/llm/evals/cassettes/<suite>-<hash>/` (`~/.local/state/llm/evals/…`)     |
 | Eval results        | `$XDG_STATE_HOME/llm/evals/runs/` (`~/.local/state/llm/evals/runs/`)              |
 | Model-list cache    | `$XDG_CACHE_HOME/llm/models/` (`~/.cache/llm/models/`)                            |
 

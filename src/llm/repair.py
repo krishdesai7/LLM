@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Recovered",
+    "apparent_leak",
     "canonical_name",
     "looks_like_call",
     "parse_arguments",
@@ -28,7 +29,7 @@ __all__ = [
 ]
 
 _FENCE = re.compile(r"```[\w-]*[ \t]*\n?(.*?)```", re.DOTALL)
-_TRAILING_COMMA = re.compile(r",\s*([}\]])")
+_TRAILING_COMMA = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|,\s*(?=[}\]])""")
 _NAME_PREFIXES = ("functions.", "function.", "tools.", "functions:")
 
 #: Tool-call tokens as Kimi (K2 onwards), DeepSeek and Qwen models emit them;
@@ -85,6 +86,9 @@ def parse_arguments(text: str) -> tuple[dict[str, Any], bool]:
         msg = "arguments must be a JSON object"
         # ruff: ignore[type-check-without-type-error] - one error type for callers
         raise ValueError(msg)
+    if not _is_json_value(value):
+        msg = "arguments must contain finite JSON values"
+        raise ValueError(msg)
     return value, repaired
 
 
@@ -97,7 +101,7 @@ def _repaired(text: str, original: ValueError) -> Any:
 
 
 def _parse_relaxed(text: str, original: ValueError) -> Any:
-    cleaned = _TRAILING_COMMA.sub(r"\1", text)
+    cleaned = _TRAILING_COMMA.sub(lambda m: "" if m[0].startswith(",") else m[0], text)
     try:
         return json.loads(cleaned)
     except ValueError:
@@ -142,6 +146,18 @@ def canonical_name(name: str, names: Collection[str]) -> str | None:
         return name
     plain = _plain_name(name)
     return next((known for known in names if _plain_name(known) == plain), None)
+
+
+def apparent_leak(text: str, names: Collection[str]) -> bool:
+    """Only request a native reissue for a standalone apparent invocation."""
+    body = text.strip()
+    if body.startswith(("<|tool_call", "<\uff5ctool\u2581call", "<tool_call>")):
+        return True
+    if body.startswith("```") and body.endswith("```"):
+        return False
+    return body.startswith(
+        ("{", "[", "```json", *(f"{name}(" for name in names))
+    ) and looks_like_call(body, names)
 
 
 # -- calls written as text --------------------------------------------------

@@ -20,8 +20,11 @@ import socket
 import threading
 import time
 import weakref
+from concurrent.futures import Future
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any, Literal, Protocol, override
 from urllib.parse import parse_qs, urljoin, urlparse, urlsplit, urlunsplit
@@ -32,9 +35,11 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Iterator, Mapping
 
 __all__ = [
+    "DeferredError",
     "FetchError",
     "Network",
     "Pages",
+    "RecordingMissError",
     "Result",
     "SearchBackend",
     "WebError",
@@ -98,7 +103,7 @@ FetchKind = Literal[
 #: to try the same URL again and again; saying so lets them switch sources.
 _ADVICE: dict[FetchKind, str] = {
     "blocked": (
-        "{host} refuses automated requests, so fetching it again will fail the "
+        "{host} denied access here. Repeating this request may fail the "
         "same way. Find this information elsewhere: search for it, or use "
         "another site that covers the same thing (a listing, review or "
         "aggregator page)."
@@ -139,6 +144,14 @@ _RETRYABLE: frozenset[FetchKind] = frozenset(
 )
 
 
+class DeferredError(WebError):
+    """Acquisition was skipped because a previous request failed."""
+
+
+class RecordingMissError(WebError):
+    """An offline query is absent from the fixture, independent of backend health."""
+
+
 class FetchError(WebError):
     """A page could not be read, classified so the model knows what to try next.
 
@@ -154,6 +167,7 @@ class FetchError(WebError):
         status: int | None = None,
         detail: str = "",
         retry_after: float | None = None,
+        exhausted: bool = False,
     ) -> None:
         self.kind: FetchKind = kind
         self.url = url
@@ -165,6 +179,8 @@ class FetchError(WebError):
         reason = f" ({', '.join(reasons)})" if reasons else ""
         wait = f" (wait about {retry_after:g} seconds)" if retry_after else ""
         advice = _ADVICE[kind].format(host=self.host, wait=wait)
+        if exhausted:
+            advice = "Retry limit reached for this document. Use another source."
         label = kind.replace("_", " ").upper()
         super().__init__(f"could not fetch {url}: {label}{reason}.\n{advice}")
 
@@ -291,13 +307,13 @@ class Network(Protocol):
 
 #: While set, every page read and search goes to this instead of the network
 #: (see :mod:`llm.evals.cassette`). ``None``, the default, is the real thing.
-recorder: Network | None = None
+recorder: ContextVar[Network | None] = ContextVar("recorder", default=None)
 
 
 def search(query: str, *, count: int = DEFAULT_RESULTS) -> list[Result]:
     """Run ``query`` against the active backend."""
-    if recorder is not None:
-        return recorder.search(query, count=count)
+    if (network := recorder.get()) is not None:
+        return network.search(query, count=count)
     return live_search(query, count=count)
 
 
@@ -310,9 +326,14 @@ def live_search(query: str, *, count: int = DEFAULT_RESULTS) -> list[Result]:
     runner = _RUNNERS[backend.name]
     try:
         return runner(backend, query, count)[:count]
+    except httpx.HTTPStatusError as exc:
+        raise _status_error(f"https://{backend.name}.search", exc.response) from exc
     except httpx.HTTPError as exc:
-        msg = f"{backend.label} request failed: {exc}"
-        raise WebError(msg) from exc
+        raise FetchError(
+            "timeout" if isinstance(exc, httpx.TimeoutException) else "unreachable",
+            f"https://{backend.name}.search",
+            detail="search request failed",
+        ) from exc
     except ValueError as exc:
         msg = f"{backend.label} returned invalid JSON: {exc}"
         raise WebError(msg) from exc
@@ -339,8 +360,8 @@ def read(url: str) -> str:
     Failures raise :class:`FetchError`, which says what went wrong and what
     to try instead.
     """
-    if recorder is not None:
-        return recorder.read(url)
+    if (network := recorder.get()) is not None:
+        return network.read(url)
     return live_read(url)
 
 
@@ -406,6 +427,14 @@ PAGE_TTL = 3600.0
 MAX_PAGES = 256
 
 
+@dataclass(frozen=True, slots=True)
+class _Failure:
+    expires: float
+    tries: int
+    kind: FetchKind | None
+    status: int | None
+
+
 class Pages:
     """Pages read this session, kept whole so the model can page through them.
 
@@ -414,9 +443,10 @@ class Pages:
 
     def __init__(self) -> None:
         self._texts: dict[str, tuple[float, str]] = {}
-        # Sub-agents read from their own threads. Not held while fetching, so
-        # two may fetch the same page at once; the second simply wins.
         self._lock = threading.Lock()
+        self._active: dict[str, Future[str]] = {}
+        self._failures: dict[str, _Failure] = {}
+        self._limited: dict[str, float] = {}
 
     def has(self, url: str) -> bool:
         """True when ``url`` is already in the cache and has not expired."""
@@ -437,12 +467,84 @@ class Pages:
             if cached is not None and _now() - cached[0] < PAGE_TTL:
                 self._texts[key] = cached
                 return cached[1]
-        text = read(url)
+            active = self._active.get(key)
+            leader = active is None
+            tries = 0
+            if active is None:
+                tries = self._admit(key, url)
+                active = Future[str]()
+                self._active[key] = active
+        future = active
+        if not leader:
+            return future.result()
+        return self._acquire(url, key, future, tries)
+
+    def _acquire(self, url: str, key: str, future: Future[str], tries: int) -> str:
+        try:
+            text = read(url)
+            with self._lock:
+                self._failures.pop(key, None)
+                self._texts[key] = (_now(), text)
+                while len(self._texts) > MAX_PAGES:
+                    del self._texts[next(iter(self._texts))]
+            future.set_result(text)
+            return text
+        except BaseException as exc:
+            if isinstance(exc, WebError):
+                self._remember_failure(key, tries, exc)
+            if tries and isinstance(exc, FetchError) and exc.retryable:
+                exhausted = FetchError(
+                    exc.kind,
+                    exc.url,
+                    status=exc.status,
+                    detail=exc.detail,
+                    retry_after=exc.retry_after,
+                    exhausted=True,
+                )
+                future.set_exception(exhausted)
+                raise exhausted from exc
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                del self._active[key]
+
+    def _remember_failure(self, key: str, tries: int, error: WebError) -> None:
+        delay = error.retry_after if isinstance(error, FetchError) else None
         with self._lock:
-            self._texts[key] = (_now(), text)
-            while len(self._texts) > MAX_PAGES:
-                del self._texts[next(iter(self._texts))]
-        return text
+            now = _now()
+            self._failures.pop(key, None)
+            self._failures[key] = _Failure(
+                now + max(120.0, delay or 0.0),
+                tries + 1,
+                error.kind if isinstance(error, FetchError) else None,
+                error.status if isinstance(error, FetchError) else None,
+            )
+            if len(self._failures) > MAX_PAGES:
+                del self._failures[next(iter(self._failures))]
+            if isinstance(error, FetchError) and error.kind == "rate_limited":
+                origin = urlsplit(key).netloc
+                until = now + (delay if delay is not None else 30.0)
+                self._limited[origin] = max(self._limited.get(origin, 0.0), until)
+
+    def _admit(self, key: str, url: str) -> int:
+        delay = self._limited.get(urlsplit(key).netloc, 0.0) - _now()
+        if delay > 0:
+            raise FetchError("rate_limited", url, status=429, retry_after=delay)
+        failed = self._failures.get(key)
+        if not failed or failed.expires <= _now():
+            return 0
+        if failed.kind is None:
+            msg = "Not run. This route already failed. Use a different source."
+            raise DeferredError(msg)
+        if failed.kind not in _RETRYABLE or failed.tries >= 2:
+            msg = (
+                "not run. This document already failed "
+                f"({failed.kind}, status {failed.status}). "
+            )
+            msg += "Use a different source."
+            raise DeferredError(msg)
+        return failed.tries
 
 
 def window(text: str, offset: int, size: int) -> str:
@@ -606,7 +708,7 @@ def _status_error(url: str, response: httpx.Response) -> FetchError:
         wait = _retry_after(response)
         return FetchError("rate_limited", url, status=status, retry_after=wait)
     kind: FetchKind
-    if status in {401, 403, 451}:
+    if status == 403:
         kind = "blocked"
     elif status in {404, 410}:
         kind = "not_found"
@@ -617,9 +719,20 @@ def _status_error(url: str, response: httpx.Response) -> FetchError:
     return FetchError(kind, url, status=status)
 
 
-def _retry_after(response: httpx.Response) -> float | None:
+def _retry_after(response: httpx.Response, *, now: float | None = None) -> float | None:
     value = response.headers.get("retry-after", "").strip()
-    return float(value) if value.isdigit() else None
+    if value.isascii() and value.isdigit():
+        return float(value)
+    if value:
+        try:
+            return max(
+                0.0,
+                parsedate_to_datetime(value).timestamp()
+                - (time.time() if now is None else now),
+            )
+        except ValueError, TypeError, OverflowError, OSError:
+            return None
+    return None
 
 
 def truncate(text: str, max_chars: int) -> str:

@@ -25,7 +25,7 @@ How much tool use a turn gets depends on its depth, which you pick per chat: the
 | Normal (default) | 15         | 30         | 3                   |
 | Research         | 50         | 100        | 8                   |
 
-The system prompt states both limits and a line on what the depth asks for. Every round of tool results ends with a count, such as `[12 calls made · aim to answer by 15]`, so the limits never come as a surprise. The round that reaches the soft limit also tells the model it very likely has enough, and should answer unless something essential is missing (`SOFT_NUDGE` in `src/llm/chat.py`). At the hard limit, the model gets one more round with tools switched off, so the turn still ends in an answer.
+The system prompt states both limits and a line on what the depth asks for. After each tool batch the next request's system message includes a count, such as `[12 calls made · aim to answer by 15]`, so the limits never come as a surprise. The round that reaches the soft limit also tells the model it very likely has enough, and should answer unless something essential is missing (`SOFT_NUDGE` in `src/llm/chat.py`). At the hard limit, the model gets one more round with tools switched off, allowing a final synthesis attempt. A failed or truncated attempt is marked incomplete.
 
 ## Failures
 
@@ -33,29 +33,30 @@ When a fetch fails, the model is told what kind of failure it was and what to tr
 
 The tools also remember what they've run:
 
-- A call that already failed isn't run again, except for one retry after a timeout or server error.
-- A repeat of a call that succeeded points back to the earlier result.
-- A site that has blocked two requests (`HOST_BLOCK_LIMIT` in `src/llm/tools.py`) isn't fetched again in that conversation.
+- Concurrent cold reads of the same normalized document share one acquisition. Offsets and find terms share its failure history too. A timeout, server failure or rate limit permits one retry. Other failures suppress that document for two minutes. A longer server delay extends the window.
+- Rate limits pause requests to that host and port according to `Retry-After` (30 seconds by default). The harness returns immediately so the model can switch sources.
+- Two distinct blocked paths pause new acquisitions from the site for two minutes. A cached page remains readable. Search backend outages also trigger a cooldown across query variations.
+- These controls save network work. A refused tool call still consumes a turn budget slot.
 
 ## Keeping models on track
 
 Models drift over a long run, so the loop works around the usual ways they go wrong:
 
-- **Tool calls written as text.** Sometimes a reply writes its call out instead of making it: as JSON at the end, in a code fence, as `fetch_url({...})`, or as Kimi, DeepSeek or Qwen tool-call tokens leaking through. The call is rewritten in history as a real call and run. If the attempt can't be read, the model is asked once to call the tool properly, so the turn doesn't end on it.
+- **Tool calls written as text.** Only native tool calls execute. An apparent standalone call can trigger one request to use the native interface. The leaked draft stays out of that request. Quoted examples and complete fenced code can remain in answers.
 - **Damaged arguments** are repaired: fenced, wrapped in prose, with trailing commas, single-quoted, or JSON inside a string. A tool name like `functions.fetch_url` is matched to `fetch_url`. Errors that can't be repaired show the tool's parameters and an example call. An unknown tool name gets a suggestion of the closest real one.
-- **No progress.** After three failed calls in a row, the result says so, lists them, and tells the model to change approach or move on.
-- **Searching without reading.** After 8 searches in a row (`SEARCH_STREAK` in `src/llm/tools.py`) with no page read, page search or note in between, the result tells the model to read the most promising result it has or answer. A repeated call answered from memory doesn't count either way. Each sub-agent keeps its own count.
-- **Fading instructions.** Every eight calls (`REMIND_EVERY`), a tool result restates the few rules that matter most, near the end of the context where the model is looking.
+- **No progress.** After three failed calls in a row, the next system message tells the model to change approach or move on.
+- **Searching without reading.** After 8 searches in a row (`SEARCH_STREAK` in `src/llm/tools.py`) with no page read, page search or note in between, the next system message tells the model to read the most promising result it has or answer. A repeated call answered from memory doesn't count either way. Each sub-agent keeps its own count.
+- **Fading instructions.** Every eight calls (`REMIND_EVERY`), the next system message restates the few rules that matter most, near the end of the context where the model is looking.
 
-A turn where any of this happened ends with a count, for example `harness: 2 tool calls recovered from text, 1 no-progress warning`, so you can see how much a model leaned on it. `session.last_events` holds the same counts.
+A turn where any of this happened ends with a count, for example `harness: 1 no-progress warning`, so you can see how much a model leaned on it. `session.last_events` holds the same counts.
 
 ## Context size
 
-Old tool results are shortened in what's sent to the model. Counting back from the newest, about 120,000 characters of tool output (`RECENT_TOOL_CHARS`) are sent whole. Older results over 2,000 characters (`ELIDE_OVER`) become a one-line stub naming the call. The saved history keeps everything, and making the same call again returns the full result from memory without a new request.
+Old tool results are shortened in what's sent to the model. Counting back from the newest, about 120,000 characters of tool output (`RECENT_TOOL_CHARS`) are sent whole. Older results over 2,000 characters (`ELIDE_OVER`) become a one-line stub naming the call. The saved history keeps everything, and repeating a page read can recover the requested window from cache. Pages expire after an hour and may be evicted earlier.
 
 ## Research notes
 
-Research notes are how findings outlive the pages. With `record`, the model first lists the items a question needs covered (every restaurant a thread names, say, several at once). It then records what it finds about each item, where it found it, and the item's status: to do, in progress, done or dead end. The notes are added to the end of every request, after the newest tool result. That keeps them in view on every round and in the final answer, and they carry over to follow-up questions:
+Research notes are how findings outlive the pages. With `record`, the model first lists the items a question needs covered (every restaurant a thread names, say, several at once). It then records what it finds about each item, where it found it, and the item's status: to do, in progress, done or dead end. The model sees notes alongside the latest tool observation in a JSON envelope. Both fields are labelled untrusted. Harness reminders stay in the system message. This separation reduces ambiguity but cannot guarantee resistance to malicious page instructions. That keeps them in view on every round and in the final answer, and they carry over to follow-up questions:
 
 ```text
 [Your research notes, from your record calls: 4 items (1 to do, 1 in progress, 1 done, 1 dead end).

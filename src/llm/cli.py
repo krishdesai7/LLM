@@ -16,6 +16,7 @@ from .chat import ChatSession
 from .registry import LLMError, Registry, config_path
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from openai import OpenAI
@@ -372,26 +373,27 @@ def eval_(
     cassettes = evals.cassette_dir(path)
     replay_mode: evals.Mode = "offline" if mode == "offline" else "auto"
     done: list[evals.Run] = []
+    destination = None
     for index, model in enumerate(models):
         ref, client = _open_spec(registry, model)
-        done.extend(
-            _run_model_eval(
-                ref,
-                client,
-                tasks,
-                cassettes=cassettes,
-                mode=replay_mode,
-                record_first=mode == "record" and index == 0,
-                runs=runs,
-                level=level,
-                budget=budget,
-                delegates=not no_delegate,
-            )
-        )
+        for result in _run_model_eval(
+            ref,
+            client,
+            tasks,
+            cassettes=cassettes,
+            mode=replay_mode,
+            record_first=mode == "record" and index == 0,
+            runs=runs,
+            level=level,
+            budget=budget,
+            delegates=not no_delegate,
+        ):
+            done.append(result)
+            destination = evals.save(done, path, destination=destination)
     detail, totals = evals.report(done)
     ui.console.print(detail)
     ui.console.print(totals)
-    ui.console.print(f"[meta]saved {evals.save(done, path)}[/meta]")
+    ui.console.print(f"[meta]saved {destination}[/meta]")
 
 
 def _eval_mode(*, offline: bool, record: bool) -> evals.Mode:
@@ -430,28 +432,24 @@ def _run_model_eval(
     level: depth.DepthName,
     budget: int | None,
     delegates: bool,
-) -> list[evals.Run]:
-    results: list[evals.Run] = []
+) -> Iterator[evals.Run]:
     for task in tasks:
         for attempt in range(runs):
             attempt_mode: evals.Mode = (
                 "record" if record_first and attempt == 0 else mode
             )
-            results.append(
-                _run_eval_attempt(
-                    task,
-                    ref,
-                    client,
-                    cassettes=cassettes,
-                    mode=attempt_mode,
-                    level=level,
-                    budget=budget,
-                    delegates=delegates,
-                    attempt=attempt,
-                    runs=runs,
-                )
+            yield _run_eval_attempt(
+                task,
+                ref,
+                client,
+                cassettes=cassettes,
+                mode=attempt_mode,
+                level=level,
+                budget=budget,
+                delegates=delegates,
+                attempt=attempt,
+                runs=runs,
             )
-    return results
 
 
 def _run_eval_attempt(

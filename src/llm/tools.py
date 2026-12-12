@@ -24,6 +24,7 @@ import difflib
 import inspect
 import json
 import threading
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
@@ -128,6 +129,7 @@ class _Attempt:
     failed: bool
     retryable: bool = False
     tries: int = 1
+    expires: float = float("inf")
 
     @property
     def may_retry(self) -> bool:
@@ -159,7 +161,9 @@ class _Memory:
     """What a box has tried, shared with the boxes of its sub-agents."""
 
     seen: dict[str, _Attempt] = field(default_factory=dict)
-    blocks: dict[str, list[int]] = field(default_factory=dict)
+    blocks: dict[str, dict[str, tuple[int, float]]] = field(default_factory=dict)
+    search_until: float = 0.0
+    transient_until: float = 0.0
     inflight: dict[str, _InFlight] = field(default_factory=dict)
     count: int = 0
     #: sub-agents call from their own threads
@@ -169,6 +173,8 @@ class _Memory:
         with self.lock:
             self.seen.clear()
             self.blocks.clear()
+            self.search_until = 0.0
+            self.transient_until = 0.0
             self.inflight.clear()
             self.count = 0
 
@@ -183,6 +189,8 @@ class ToolBox:
         memory: _Memory | None = None,
         pages: web.Pages | None = None,
     ) -> None:
+        self.decision = "new"
+        self._controls: list[str] = []
         self._tools = {tool.name: tool for tool in tools}
         self._memory = memory or _Memory()
         self._pages = pages
@@ -225,16 +233,27 @@ class ToolBox:
         """Begin counting afresh. What was tried stays remembered."""
         self._failures.clear()
         self._searches = 0
+        self._controls.clear()
         self.events.clear()
 
+    def take_controls(self) -> list[str]:
+        controls, self._controls = self._controls, list[str]()
+        return controls
+
     def call(
-        self, name: str, arguments: str, *, history: Sequence[Message] = ()
+        self,
+        name: str,
+        arguments: str,
+        *,
+        history: Sequence[Message] = (),
+        separate: bool = False,
     ) -> str:
         """Run a requested tool. Never raises: failures come back as text."""
         memory = self._memory
         with memory.lock:
             memory.count += 1
             number = memory.count
+        self.decision = "execute"
         refused = self.events["refused"]
         try:
             output = self._dispatch(name, arguments, number, history)
@@ -243,10 +262,14 @@ class ToolBox:
         # ruff: ignore[blind-except] - contain failures during dispatch too
         except Exception as exc:
             output = f"Error: {type(exc).__name__}: {exc}"
+        raw = output
         if (
             self.events["refused"] == refused
         ):  # an answer from memory counts for neither
             output = self._count_search(name, output)
+            if separate and raw != output:
+                self._controls.append(output[len(raw) :].strip())
+                output = raw
         if not output.startswith("Error:"):
             self._failures.clear()
             return output
@@ -255,6 +278,11 @@ class ToolBox:
         if len(self._failures) % STALL_AFTER:
             return output
         self.events["stalled"] += 1
+        if separate:
+            self._controls.append(
+                "No progress. Switch to a different source or branch."
+            )
+            return output
         tried = "\n".join(f"- {line}" for line in self._failures[-STALL_AFTER:])
         return (
             f"{output}\n\n[No progress: the last {STALL_AFTER} calls all failed:\n"
@@ -303,15 +331,20 @@ class ToolBox:
             # A write must reflect earlier successful transitions, including
             # siblings in this batch. Its acknowledgment cannot be cached.
             return _run(record_tool(ledger.Ledger.from_messages(history)), kwargs)[0]
+        return self._acquire(tool, kwargs, number)
+
+    def _acquire(self, tool: Tool, kwargs: dict[str, Any], number: int) -> str:
+        known = tool.name
         url = kwargs.get("url")
-        if isinstance(url, str):
-            try:
-                parsed = urlsplit(url.strip())
-                _ = parsed.port  # validates syntax and range
-            except ValueError as exc:
-                raise ToolInputError(f"invalid URL ({exc})") from exc
+        _validate_url(url)
         key = _call_key(tool, kwargs)
         host = _block_host(url)
+        if known == "web_search" and self._memory.search_until > time.monotonic():
+            self.decision = "cooldown"
+            return (
+                "Error: search backend unavailable during cooldown. "
+                "Changing query terms cannot help. Use a known source."
+            )
         bypass = (
             self._pages is not None
             and known in _READS
@@ -320,26 +353,35 @@ class ToolBox:
         )
         slot, earlier, refusal = self._claim_slot(key, host, bypass)
         if slot is None:
+            self.decision = "cached" if earlier and not earlier.failed else "refused"
             return refusal or ""
+        if bypass:
+            self.decision = "page_cache"
         return self._execute_slot(tool, kwargs, key, slot, host, number, earlier)
 
     def _refusal(
         self, key: str, host: str | None, bypass_block: bool
     ) -> tuple[_Attempt | None, str | None]:
         earlier = self._memory.seen.get(key)
+        if earlier and earlier.expires <= time.monotonic():
+            earlier = None
         if earlier is not None and not earlier.may_retry:
             return earlier, earlier.repeat()
         if bypass_block or not host:
             return earlier, None
-        blocks = self._memory.blocks.get(host, [])
+        blocks = [
+            number
+            for number, expires in self._memory.blocks.get(host, {}).values()
+            if expires > time.monotonic()
+        ]
         if len(blocks) < HOST_BLOCK_LIMIT:
             return earlier, None
         numbers = ", ".join(f"#{n}" for n in blocks)
         return (
             earlier,
             (
-                f"Error: not run. {host} blocked calls {numbers}, so it will "
-                "block this one too. Get this information from a different site."
+                f"Error: not run. {host} blocked calls {numbers}. "
+                "This route is cooling down. Try another source."
             ),
         )
 
@@ -374,10 +416,12 @@ class ToolBox:
         try:
             output, error = _run(tool, kwargs)
             blocked = _is_host_block(error, output)
+            self._failure_policy(tool, error)
             attempt = _Attempt(
                 number=number,
                 output=output,
-                failed=output.startswith("Error:"),
+                failed=error is not None,
+                expires=time.monotonic() + 120 if error else float("inf"),
                 retryable=isinstance(error, web.FetchError) and error.retryable,
                 tries=earlier.tries + 1 if earlier else 1,
             )
@@ -385,12 +429,48 @@ class ToolBox:
         finally:
             with self._memory.lock:
                 if attempt is not None:
-                    self._memory.seen[key] = attempt
+                    if self._pages is None or tool.name not in _READS:
+                        self._memory.seen[key] = attempt
                     if host and blocked:
-                        self._memory.blocks.setdefault(host, []).append(number)
+                        self._memory.blocks.setdefault(host, {})[
+                            web.normalize_url(kwargs["url"]).partition("?")[0]
+                        ] = (number, time.monotonic() + 120.0)
                 if self._memory.inflight.get(key) is slot:
                     del self._memory.inflight[key]
             slot.done.set()
+
+    def _failure_policy(self, tool: Tool, error: Exception | None) -> None:
+        if isinstance(error, web.RecordingMissError):
+            self.decision = "recording_miss"
+            return
+        if isinstance(error, web.DeferredError):
+            self.decision = "deferred"
+            self.events["refused"] += 1
+        if isinstance(error, web.FetchError):
+            self.decision = error.kind
+        if tool.name == "web_search":
+            with self._memory.lock:
+                self._search_health(error)
+
+    def _search_health(self, error: Exception | None) -> None:
+        memory = self._memory
+        if error is None:
+            memory.transient_until = 0.0
+            return
+        if not isinstance(error, web.WebError):
+            return
+        now = time.monotonic()
+        delay = 30.0
+        if isinstance(error, web.FetchError):
+            if (
+                error.kind in {"timeout", "server_error"}
+                and memory.transient_until <= now
+            ):
+                memory.transient_until = now + 30.0
+                return
+            delay = error.retry_after if error.retry_after is not None else delay
+        memory.search_until = max(memory.search_until, now + delay)
+        memory.transient_until = 0.0
 
     def _unknown(self, name: str) -> str:
         close = difflib.get_close_matches(name, self.names, n=1, cutoff=0.5)
@@ -405,9 +485,14 @@ class ToolBox:
 def _run(tool: Tool, kwargs: dict[str, Any]) -> tuple[str, Exception | None]:
     """The tool's output, or an error message and the exception behind it."""
     try:
-        return tool.run(**kwargs), None
+        inspect.signature(tool.run).bind(**kwargs)
     except TypeError as exc:
         return f"Error: wrong arguments for {tool.name} ({exc}).\n{tool.usage()}", exc
+    try:
+        output = tool.run(**kwargs)
+        if output.startswith("Error:"):
+            output = "Retrieved text:\n" + output
+        return output, None
     except ToolInputError as exc:
         return f"Error: {exc}.\n{tool.usage()}", exc
     except web.WebError as exc:
@@ -415,6 +500,15 @@ def _run(tool: Tool, kwargs: dict[str, Any]) -> tuple[str, Exception | None]:
     # ruff: ignore[blind-except] - a tool must never kill the turn
     except Exception as exc:
         return f"Error: {type(exc).__name__}: {exc}", exc
+
+
+def _validate_url(url: Any) -> None:
+    if isinstance(url, str):
+        try:
+            parsed = urlsplit(url.strip())
+            _ = parsed.port
+        except ValueError as exc:
+            raise ToolInputError(f"invalid URL ({exc})") from exc
 
 
 def _block_host(url: Any) -> str | None:
@@ -623,10 +717,10 @@ def record_tool(notes: ledger.Ledger | None = None) -> Tool:
         writes_notes=True,
         description=(
             "Keep notes on a question with many parts. Record each item you "
-            "need to cover (a restaurant, a product, a claim to check) when you "
+            "need to cover when you "
             "identify it, then record what you find about it, where, and how "
             "far along it is. Your notes are shown back to you after every "
-            "tool result, so nothing you record is lost as older results are "
+            "tool result. Findings clip at 500 characters and older notes are "
             "shortened. Recording an item again updates it."
         ),
         parameters={
@@ -636,7 +730,7 @@ def record_tool(notes: ledger.Ledger | None = None) -> Tool:
                     "type": "string",
                     "description": (
                         "What this note is about, named the same way each time, "
-                        "e.g. 'Via Carota'."
+                        "e.g. 'Claim A'."
                     ),
                 },
                 "items": {
