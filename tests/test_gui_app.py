@@ -21,7 +21,7 @@ from llm import balance, catalog, reddit
 from llm.chat import ChatSession
 from llm.gui.app import create_app
 from llm.gui.runs import ChatRun, RunManager
-from llm.gui.security import COOKIE
+from llm.gui.security import cookie_name
 from llm.gui.store import ChatStore, Settings
 from llm.registry import Registry
 
@@ -86,7 +86,7 @@ def app(fake_registry: Registry, store: ChatStore) -> Litestar:
 def _client(app: Litestar, *, cookie: bool = True) -> TestClient[Litestar]:
     client = TestClient(app, base_url=f"http://127.0.0.1:{PORT}")
     if cookie:
-        client.headers["cookie"] = f"{COOKIE}={LAUNCH_KEY}"
+        client.headers["cookie"] = f"{cookie_name(PORT)}={LAUNCH_KEY}"
     return client
 
 

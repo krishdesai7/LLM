@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 
 from llm.cli import app
 from llm.gui import launch
-from llm.gui.security import COOKIE
+from llm.gui.security import cookie_name
 from llm.registry import Registry, UnknownModelError
 
 if TYPE_CHECKING:
@@ -114,16 +114,24 @@ def test_the_cli_reports_launch_errors_without_a_traceback() -> None:
     assert "Traceback" not in result.output
 
 
-def test_the_app_factory_builds_a_guarded_app_from_the_environment() -> None:
+def test_the_app_factory_builds_a_guarded_app_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     port = _free_port()
+    captured: dict[str, Any] = {}
+
+    def fake_server(_port: int) -> None:
+        captured["app"] = launch.app_factory()
+        captured["token"] = os.environ[launch.ENV_TOKEN]
+
+    monkeypatch.setattr(launch, "_run_server", fake_server)
     launch.serve(
         Registry.load(), model="moonshot/kimi-k2", port=port, open_browser=False
     )
-    served = launch.app_factory()
-    client = TestClient(served, base_url=f"http://127.0.0.1:{port}")
+    assert launch.ENV_TOKEN not in os.environ
+    client = TestClient(captured["app"], base_url=f"http://127.0.0.1:{port}")
     assert client.get("/api/state").status_code == 403
-    token = os.environ[launch.ENV_TOKEN]
-    client.headers["cookie"] = f"{COOKIE}={token}"
+    client.headers["cookie"] = f"{cookie_name(port)}={captured['token']}"
     state = client.get("/api/state").json()
     assert state["default_model"] == "moonshot/kimi-k2"
 

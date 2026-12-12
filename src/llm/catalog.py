@@ -91,7 +91,19 @@ def _normalise(model_id: str) -> str:
 
 
 def _cache_file(provider_name: str) -> Path:
-    return cache_dir() / f"{provider_name}.json"
+    if (
+        not provider_name
+        or provider_name in {".", ".."}
+        or any(sep in provider_name for sep in ("/", "\\", "\0"))
+    ):
+        msg = f"invalid provider name for cache path: {provider_name!r}"
+        raise ValueError(msg)
+    directory = cache_dir()
+    path = directory / f"{provider_name}.json"
+    if not path.resolve().is_relative_to(directory.resolve()):
+        msg = f"invalid provider name for cache path: {provider_name!r}"
+        raise ValueError(msg)
+    return path
 
 
 def _read_cache(provider_name: str, ttl: float) -> list[str] | None:

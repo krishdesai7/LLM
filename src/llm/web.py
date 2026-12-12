@@ -560,28 +560,80 @@ def get_guarded(
         timeout=TIMEOUT,
         follow_redirects=False,
         headers=dict(headers),
+        trust_env=False,
     ) as client:
         for _ in range(MAX_REDIRECTS + 1):
-            _assert_public(current)
-            response = client.get(current)
-            if response.is_redirect:
-                location = response.headers.get("location")
-                if not location:
-                    break
-                current = urljoin(current, location)
-                continue
-            _assert_small_enough(response)
-            response.raise_for_status()
-            return response
+            ips = _assert_public(current)
+            response, next_url = _fetch_hop(client, current, ips)
+            if response is not None:
+                return response
+            if next_url is not None:
+                current = next_url
     msg = f"too many redirects starting at {url}"
     raise WebError(msg)
 
 
-def _assert_public(url: str) -> None:
+def _fetch_hop(
+    client: httpx.Client, current: str, ips: list[str] | None
+) -> tuple[httpx.Response | None, str | None]:
+    targets = _pinned_targets(current, ips)
+    for index, (target, extra_headers, extensions) in enumerate(targets):
+        try:
+            with client.stream(
+                "GET", target, headers=extra_headers, extensions=extensions
+            ) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise FetchError(
+                            "rejected",
+                            current,
+                            status=response.status_code,
+                            detail="missing redirect location",
+                        )
+                    return None, urljoin(current, location)
+                _assert_small_enough_headers(response)
+                body = _read_bounded(response)
+        except httpx.ConnectError, httpx.ConnectTimeout:
+            if index + 1 < len(targets):
+                continue
+            raise
+        built = httpx.Response(
+            status_code=response.status_code,
+            headers=response.headers,
+            content=body,
+            request=response.request,
+        )
+        built.raise_for_status()
+        return built, None
+    msg = f"could not connect to {current}"
+    raise WebError(msg)
+
+
+def _pinned_targets(
+    current: str, ips: list[str] | None
+) -> list[tuple[str, dict[str, str], dict[str, Any]]]:
+    if not ips:
+        return [(current, {}, {})]
+    parsed = httpx.URL(current)
+    host_header = parsed.netloc.decode("ascii")
+    sni = {"sni_hostname": parsed.host} if parsed.scheme == "https" else {}
+    targets: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+    for ip in ips:
+        if ip == parsed.host:
+            targets.append((current, {}, {}))
+        else:
+            pinned = str(parsed.copy_with(host=ip))
+            targets.append((pinned, {"Host": host_header}, sni))
+    return targets
+
+
+def _assert_public(url: str) -> list[str] | None:
     """Refuse anything that is not a public http(s) address.
 
     The model chooses these URLs, so this keeps a prompt from steering the
-    fetcher at localhost or the private network.
+    fetcher at localhost or the private network. Returns validated public IPs
+    to pin the connection against DNS rebinding.
     """
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
@@ -592,25 +644,50 @@ def _assert_public(url: str) -> None:
         msg = f"no host in URL {url!r}"
         raise WebError(msg)
     try:
-        infos = socket.getaddrinfo(host, parsed.port or 0, proto=socket.IPPROTO_TCP)
+        port = parsed.port
+    except ValueError as exc:
+        msg = f"invalid port in URL {url!r}: {exc}"
+        raise WebError(msg) from exc
+    if port is not None and port not in {80, 443}:
+        msg = f"refusing to fetch {host}:{port}: only ports 80 and 443 are allowed"
+        raise WebError(msg)
+    try:
+        infos = socket.getaddrinfo(
+            host,
+            port or (443 if parsed.scheme == "https" else 80),
+            proto=socket.IPPROTO_TCP,
+        )
     except OSError as exc:
         msg = f"could not resolve {host}: {exc}"
         raise WebError(msg) from exc
+    ips: list[str] = []
     for info in infos:
-        address = ipaddress.ip_address(info[4][0])
+        raw_ip = str(info[4][0])
+        address = ipaddress.ip_address(raw_ip)
         if not address.is_global or address.is_multicast:
             msg = f"refusing to fetch {host} ({address}): not a public address"
             raise WebError(msg)
+        clean_ip = raw_ip.partition("%")[0]
+        if clean_ip not in ips:
+            ips.append(clean_ip)
+    return ips
 
 
-def _assert_small_enough(response: httpx.Response) -> None:
+def _assert_small_enough_headers(response: httpx.Response) -> None:
     declared = response.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > MAX_BYTES:
         msg = f"response is {declared} bytes, over the {MAX_BYTES} limit"
         raise WebError(msg)
-    if len(response.content) > MAX_BYTES:
-        msg = f"response exceeded the {MAX_BYTES} byte limit"
-        raise WebError(msg)
+
+
+def _read_bounded(response: httpx.Response) -> bytes:
+    body = bytearray()
+    for chunk in response.iter_bytes():
+        body.extend(chunk)
+        if len(body) > MAX_BYTES:
+            msg = f"response exceeded the {MAX_BYTES} byte limit"
+            raise WebError(msg)
+    return bytes(body)
 
 
 # The backend endpoints below are configured by the user, not chosen by the

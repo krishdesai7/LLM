@@ -47,6 +47,7 @@ def serve(
         registry.resolve(model)  # fail on a typo now, not in the first chat
     _ensure_free(port)
 
+    previous = {key: os.environ.get(key) for key in ENV_KEYS}
     token = make_token()
     os.environ[ENV_TOKEN] = token
     os.environ[ENV_PORT] = str(port)
@@ -58,9 +59,18 @@ def serve(
     url = f"http://{HOST}:{port}/?token={token}"
     ui.console.print(f"[meta]chat GUI at[/meta] {url}", soft_wrap=True, highlight=False)
     ui.console.print("[meta]ctrl-c to stop[/meta]")
-    if open_browser:
-        threading.Thread(target=_open_when_ready, args=(port, url), daemon=True).start()
-    _run_server(port)
+    try:
+        if open_browser:
+            threading.Thread(
+                target=_open_when_ready, args=(port, url), daemon=True
+            ).start()
+        _run_server(port)
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def app_factory() -> Litestar:

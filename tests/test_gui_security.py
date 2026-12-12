@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from litestar import Litestar, get, post
 from litestar.middleware import DefineMiddleware
 from litestar.testing import TestClient
 
-from llm.gui.security import COOKIE, Guard, make_token
+from llm.gui.security import COOKIE, Guard, cookie_name, make_token
 
 PORT = 8765
 LAUNCH_KEY = "launch-key-for-tests"
-GOOD = {"cookie": f"{COOKIE}={LAUNCH_KEY}"}
+COOKIE_NAME = cookie_name(PORT)
+GOOD = {"cookie": f"{COOKIE_NAME}={LAUNCH_KEY}"}
 
 
 @pytest.fixture
@@ -53,11 +56,15 @@ def test_no_cookie_is_403_with_relaunch_hint(client: TestClient[Litestar]) -> No
 
 
 def test_wrong_cookie_is_403(client: TestClient[Litestar]) -> None:
-    assert client.get("/ping", headers={"cookie": f"{COOKIE}=nope"}).status_code == 403
+    assert (
+        client.get("/ping", headers={"cookie": f"{COOKIE_NAME}=nope"}).status_code == 403
+    )
 
 
 def test_non_ascii_cookie_is_403_not_a_crash(client: TestClient[Litestar]) -> None:
-    response = client.get("/ping", headers={b"cookie": f"{COOKIE}=tök€n".encode()})
+    response = client.get(
+        "/ping", headers={b"cookie": f"{COOKIE_NAME}=tök€n".encode()}
+    )
     assert response.status_code == 403
 
 
@@ -65,7 +72,7 @@ def test_token_query_sets_cookie_and_redirects(client: TestClient[Litestar]) -> 
     response = client.get(f"/?token={LAUNCH_KEY}", follow_redirects=False)
     assert response.status_code == 303
     assert response.headers["location"] == "/"
-    assert f"{COOKIE}={LAUNCH_KEY}" in response.headers["set-cookie"]
+    assert f"{COOKIE_NAME}={LAUNCH_KEY}" in response.headers["set-cookie"]
 
 
 def test_cookie_flags(client: TestClient[Litestar]) -> None:
@@ -75,8 +82,68 @@ def test_cookie_flags(client: TestClient[Litestar]) -> None:
         .lower()
     )
     assert "httponly" in cookie
-    assert "samesite=strict" in cookie
+    assert "samesite=lax" in cookie
     assert "path=/" in cookie
+
+
+def test_cookie_name_is_port_scoped() -> None:
+    assert cookie_name(8765) != cookie_name(9000)
+    assert cookie_name(PORT).startswith(COOKIE)
+
+
+def test_multiple_cookie_headers_are_honored() -> None:
+    import asyncio
+
+    seen: list[int] = []
+
+    async def inner(_scope: Any, _receive: Any, send: Any) -> None:
+        seen.append(1)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    guard = Guard(inner, token=LAUNCH_KEY, port=PORT)
+    sent: list[dict[str, Any]] = []
+
+    async def call(headers: list[tuple[bytes, bytes]]) -> int:
+        sent.clear()
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/ping",
+            "query_string": b"",
+            "headers": headers,
+        }
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b""}
+
+        async def send(event: dict[str, Any]) -> None:
+            sent.append(event)
+
+        await guard(scope, receive, send)
+        return int(sent[0]["status"])
+
+    ok_status = asyncio.run(
+        call(
+            [
+                (b"host", f"127.0.0.1:{PORT}".encode()),
+                (b"cookie", b"other=1"),
+                (b"cookie", f"{COOKIE_NAME}={LAUNCH_KEY}".encode()),
+            ]
+        )
+    )
+    dup_host_status = asyncio.run(
+        call(
+            [
+                (b"host", f"127.0.0.1:{PORT}".encode()),
+                (b"host", b"evil.example"),
+                (b"cookie", f"{COOKIE_NAME}={LAUNCH_KEY}".encode()),
+            ]
+        )
+    )
+    assert ok_status == 200
+    assert seen == [1]
+    assert dup_host_status == 403
 
 
 def test_wrong_token_query_is_403(client: TestClient[Litestar]) -> None:

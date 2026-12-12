@@ -137,8 +137,12 @@ def _task(raw: Any, path: Path) -> Task:
     if not isinstance(raw, dict) or not raw.get("id") or not raw.get("prompt"):
         msg = f"every [[task]] in {path} needs an id and a prompt"
         raise SuiteError(msg)
+    task_id = str(raw["id"])
+    if task_id in {".", ".."} or any(sep in task_id for sep in ("/", "\\", "\0")):
+        msg = f"invalid task id {task_id!r} in {path}"
+        raise SuiteError(msg)
     return Task(
-        id=str(raw["id"]),
+        id=task_id,
         prompt=" ".join(str(raw["prompt"]).split()),
         expect=[_check(c, raw["id"], path) for c in raw.get("expect", [])],
         forbid=[_check(c, raw["id"], path) for c in raw.get("forbid", [])],
@@ -196,9 +200,13 @@ def run_task(
         session.soft_budget = max(1, budget // 2)
     if not delegates:
         session.max_delegates = 0
+    cassette_path = cassettes / f"{task.id}.json"
+    if not cassette_path.resolve().is_relative_to(cassettes.resolve()):
+        msg = f"invalid task id {task.id!r}"
+        raise SuiteError(msg)
     started = time.monotonic()
     error = ""
-    with Cassette(cassettes / f"{task.id}.json", mode=mode):
+    with Cassette(cassette_path, mode=mode):
         try:
             for _ in session.stream(task.prompt):
                 pass
