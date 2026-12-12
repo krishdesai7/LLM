@@ -11,8 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Any
 
-    from httpx._client import Client
-    from httpx._models import Request, Response
+    from httpx import Client, Request, Response
 
 # Trimmed from a real Redlib thread page: site chrome, a post, and a comment
 # with a nested reply.

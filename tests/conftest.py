@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast, override
 
 import pytest
 
@@ -106,6 +106,20 @@ class GatedStream:
         pass
 
 
+class GatedCompletions(FakeCompletions):
+    """Fake completions that opens gated streams."""
+
+    def __init__(self, client: GatedClient, rounds: list[list[Any]]) -> None:
+        super().__init__(rounds)
+        self._client = client
+
+    @override
+    def create(self, **kwargs: Any) -> GatedStream:
+        index = min(len(self.calls), len(self.rounds) - 1)
+        self.calls.append(kwargs)
+        return GatedStream(self.rounds[index], index, self._client)
+
+
 class GatedClient(FakeClient):
     """A fake client whose streams can be paused at ``(round, chunk)`` gates."""
 
@@ -116,13 +130,8 @@ class GatedClient(FakeClient):
         self.rounds = rounds
         self.gates = {key: threading.Event() for key in gates}
         self.reached = {key: threading.Event() for key in gates}
-        self.completions.create = self._create
-        self._calls = 0
-
-    def _create(self, **_kwargs: Any) -> GatedStream:
-        index = min(self._calls, len(self.rounds) - 1)
-        self._calls += 1
-        return GatedStream(self.rounds[index], index, self)
+        self.completions: FakeCompletions = GatedCompletions(self, rounds)
+        self.chat = type("_Chat", (), {"completions": self.completions})()
 
 
 def text_chunk(text: str) -> FakeChunk:
@@ -191,7 +200,7 @@ def make_session() -> Any:
     ) -> ChatSession:
         if rounds is None:
             rounds = [default_round() if chunks is None else chunks]
-        return ChatSession(ref=REF, client=FakeClient(rounds), **kwargs)  # ty: ignore[invalid-argument-type]
+        return ChatSession(ref=REF, client=FakeClient(rounds), **kwargs)
 
     return _make
 
@@ -203,4 +212,4 @@ def fake_registry() -> Registry:
 
 def calls_of(session: ChatSession) -> list[dict[str, Any]]:
     """The requests a session's fake client received."""
-    return session.client.completions.calls  # ty: ignore[missing-attribute]
+    return cast("FakeClient", session.client).completions.calls

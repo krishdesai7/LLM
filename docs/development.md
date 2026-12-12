@@ -7,10 +7,11 @@ uv format
 uv run ruff check
 uv run pyrefly check
 uv check
+uv run complexipy src
 uv run pytest
 ```
 
-Ty, which runs as part of `uv check`, is advisory: its findings don't block a change. Pyrefly runs in strict mode (see `[tool.pyrefly]` in `pyproject.toml`).
+Ty (which runs as part of `uv check`) and `complexipy` are advisory: their findings don't block a change. Pyrefly runs in strict mode (see `[tool.pyrefly]` in `pyproject.toml`). `complexipy` reports cognitive complexity per function.
 
 The GUI's browser libraries are vendored, with no build step. For their versions, hashes and update procedure, see [`src/llm/gui/static/vendor/README.md`](../src/llm/gui/static/vendor/README.md).
 

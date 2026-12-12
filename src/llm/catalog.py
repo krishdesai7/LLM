@@ -18,7 +18,7 @@ from .registry import make_client
 if TYPE_CHECKING:
     from typing import Any, Literal
 
-    from openai._client import OpenAI
+    from openai import OpenAI
     from openai.pagination import SyncPage
     from openai.types.model import Model
 

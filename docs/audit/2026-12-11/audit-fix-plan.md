@@ -8,12 +8,12 @@ Derived from [docs/repo-audit.md](file:///Users/krish/Developer/LLM/docs/repo-au
 
 Establish a green check baseline before touching application behavior.
 
-- [ ] **Fix failing typecheck baseline (**`pyrefly` **and** `ty`**)**
+- [x] **Fix failing typecheck baseline (**`pyrefly` **and** `ty`**)**
     - Fix `GatedClient` method override in [conftest.py](file:///Users/krish/Developer/LLM/tests/conftest.py#L119) (subclass `FakeCompletions` instead of assigning `self.completions.create`).
     - Narrow `runs.get(chat_id)` before accessing `.owner` in [test_gui_app.py](file:///Users/krish/Developer/LLM/tests/test_gui_app.py#L577-L585).
     - Define a lightweight client `Protocol` on [ChatSession](file:///Users/krish/Developer/LLM/src/llm/chat.py#L227) (or accept `OpenAI | ...`), type `KeyPressEvent` in [repl.py](file:///Users/krish/Developer/LLM/src/llm/repl.py#L294-L299), type `ReasoningReplay` in [test_chat.py](file:///Users/krish/Developer/LLM/tests/test_chat.py#L239), use `monkeypatch.setattr` in [test_gui_runs.py](file:///Users/krish/Developer/LLM/tests/test_gui_runs.py#L358), and cast in [conftest.py](file:///Users/krish/Developer/LLM/tests/conftest.py#L206).
     - Remove `permissive-ignores = true` from [pyproject.toml](file:///Users/krish/Developer/LLM/pyproject.toml#L53) while retaining `ty_extensions.AlwaysFalsy` narrowing in [balance.py](file:///Users/krish/Developer/LLM/src/llm/balance.py#L17-L56).
-- [ ] **Clean up** `pyproject.toml` **and dependency imports**
+- [x] **Clean up** `pyproject.toml` **and dependency imports**
     - Replace placeholder `description` in [pyproject.toml](file:///Users/krish/Developer/LLM/pyproject.toml#L4).
     - Lower `requires-python` from `>=3.15` to `>=3.14` in [pyproject.toml](file:///Users/krish/Developer/LLM/pyproject.toml#L6) (confirming tests pass; nothing uses 3.15-only syntax).
     - Add `complexipy` to `[dependency-groups].dev` in [pyproject.toml](file:///Users/krish/Developer/LLM/pyproject.toml#L25-L31) and document it in [docs/development.md](file:///Users/krish/Developer/LLM/docs/development.md).
@@ -60,7 +60,7 @@ Establish a green check baseline before touching application behavior.
 - [ ] **Fix** `ledger.py` **edge cases**
     - Reject non-string finding/source and empty `status=""`; fix `"added 0 to do"` for existing items and blank `"  -  (source)"` formatting; bound total size in `render(compact=True)`; avoid taking only a short heading line in `_from_report`.
 - [ ] **Improve** `registry.py` **config &** `.env` **handling**
-    - Decide and implement `.env` support (autoload `.env` without overriding exported vars) _or_ remove `(or in .env)` from `MissingAPIKeyError`.
+    - Keep not reading `.env` (managed by `mise`) and remove `(or in .env)` from `MissingAPIKeyError` in [registry.py](file:///Users/krish/Developer/LLM/src/llm/registry.py#L99-L100).
     - Add strict pure-Python TOML validation (check string/table types cleanly raising `LLMError`, error on missing explicit `$LLM_CONFIG`, detect alias cycles with explicit `LLMError`, and support `[providers.<name>.reasoning_replay]` in `config.toml`).
 
 ---
@@ -120,6 +120,6 @@ Establish a green check baseline before touching application behavior.
 
 - [ ] **Expand test suite**
     - Add unit tests for [catalog.py](file:///Users/krish/Developer/LLM/src/llm/catalog.py), [ui.py](file:///Users/krish/Developer/LLM/src/llm/ui.py), streaming `MAX_BYTES` in [test_web.py](file:///Users/krish/Developer/LLM/tests/test_web.py), and core CLI error/flag handling in [test_cli.py](file:///Users/krish/Developer/LLM/tests/test_cli.py).
-    - Add fast JS logic unit tests (`node --test`) plus opt-in real-browser E2E smoke tests (`safaridriver` or Playwright WebKit — awaiting preference).
+    - Add fast JS logic unit tests (`node --test`), headless `playwright.webkit` E2E tests for routine runs, and opt-in `selenium` + `safaridriver` smoke tests under a `@pytest.mark.safari` marker for real macOS Safari coverage.
 - [ ] **Sync documentation**
     - Update [README.md](file:///Users/krish/Developer/LLM/README.md) (`.env` behavior, hardcoded Kimi/prefix rules, `ask --markdown` stderr behavior, `fallback_key`, `meter.json` & eval default paths, `/m`/`/quit`/`/?`), [repl.py](file:///Users/krish/Developer/LLM/src/llm/repl.py#L262-L274) `_HELP`, [docs/web-access.md](file:///Users/krish/Developer/LLM/docs/web-access.md#L85), and [2026-10-18-chat-gui-design.md](file:///Users/krish/Developer/LLM/docs/superpowers/specs/2026-10-18-chat-gui-design.md).

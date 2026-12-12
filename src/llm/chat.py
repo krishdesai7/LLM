@@ -12,26 +12,47 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date
-from typing import TYPE_CHECKING, Literal, cast, override
+from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 
 from . import delegate, ledger, repair
 from .depth import DEFAULT, DEPTHS, DepthName
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Generator, Iterator, Sequence
     from typing import Any, Final, LiteralString
 
-    from openai import OpenAI, Stream
-    from openai.types.chat import (
-        ChatCompletionChunk,
-        ChatCompletionMessageParam,
-    )
+    from openai.types.chat import ChatCompletionMessageParam
 
     from .registry import ModelRef, ReasoningReplay
     from .repair import Recovered
     from .tools import ToolBox
 
-__all__: list[str] = ["ChatSession", "Delta", "Message", "ToolCall", "Usage"]
+
+class _Stream(Protocol):
+    def __iter__(self) -> Iterator[Any]: ...
+    def close(self) -> None: ...
+
+
+class _ChatNamespace(Protocol):
+    @property
+    def completions(self) -> Any: ...
+
+
+class ChatClient(Protocol):
+    """Structural client interface satisfied by ``openai.OpenAI`` and test fakes."""
+
+    @property
+    def chat(self) -> _ChatNamespace: ...
+
+
+__all__: list[str] = [
+    "ChatClient",
+    "ChatSession",
+    "Delta",
+    "Message",
+    "ToolCall",
+    "Usage",
+]
 
 type Role = Literal["system", "user", "assistant", "tool"]
 type DeltaKind = Literal["text", "reasoning", "tool_call", "tool_result", "notice"]
@@ -228,7 +249,7 @@ class ChatSession:
     """A single conversation, pinned to one model at a time."""
 
     ref: ModelRef
-    client: OpenAI
+    client: ChatClient
     system: str | None = None
     messages: list[Message] = field(default_factory=list)
     params: dict[str, Any] = field(default_factory=dict)
@@ -254,10 +275,10 @@ class ChatSession:
     def model_id(self) -> str:
         return self.ref.model_id
 
-    def switch(self, ref: ModelRef, client: OpenAI) -> None:
+    def switch(self, ref: ModelRef, client: ChatClient) -> None:
         """Point the conversation at a different model, keeping history."""
         self.ref: ModelRef = ref
-        self.client: OpenAI = client
+        self.client: ChatClient = client
 
     def clear(self) -> None:
         self.messages.clear()
@@ -446,7 +467,7 @@ class ChatSession:
         thinking: list[str] = []
         watch = _Stopwatch()
         pending: dict[int, _PartialCall] = {}
-        stream: Stream[ChatCompletionChunk] = self._create(final=final, extra=extra)
+        stream: _Stream = self._create(final=final, extra=extra)
         try:
             for chunk in stream:
                 self._accumulate_usage(chunk)
@@ -476,9 +497,7 @@ class ChatSession:
                 )
             )
 
-    def _create(
-        self, *, final: bool = False, extra: Sequence[Message] = ()
-    ) -> Stream[ChatCompletionChunk]:
+    def _create(self, *, final: bool = False, extra: Sequence[Message] = ()) -> _Stream:
         options: dict[str, Any] = {}
         if self.tools:
             schemas: list[dict[str, Any]] = self.tools.schemas()

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import httpx
 import pytest
 
 from llm import repl
@@ -99,14 +100,13 @@ def test_save_writes_a_transcript(
 def test_api_errors_do_not_kill_the_session(
     drive: Any, make_session: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import httpx2
     from openai import APIError
 
     session = make_session()
-    request = httpx2.Request("POST", "https://fake.test/v1/chat/completions")
+    request = httpx.Request("POST", "https://fake.test/v1/chat/completions")
 
     def boom(**_kwargs: Any) -> Any:
-        raise APIError("upstream exploded", request=request, body=None)
+        raise APIError("upstream exploded", request=cast("Any", request), body=None)
 
     monkeypatch.setattr(session.client.completions, "create", boom)
     out = drive(["hi", "/clear"], session)

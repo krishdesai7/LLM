@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import date
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from conftest import (
@@ -19,6 +19,9 @@ from llm import chat
 from llm.chat import Message, ToolCall
 from llm.registry import ModelRef, Provider
 from llm.tools import WEB_SEARCH, Tool, ToolBox, web_toolbox
+
+if TYPE_CHECKING:
+    from llm.registry import ReasoningReplay
 
 
 def test_stream_yields_reasoning_and_text(make_session: Any) -> None:
@@ -236,12 +239,12 @@ def test_results_the_model_has_not_read_yet_are_kept(make_session: Any) -> None:
 # -- sending reasoning back ---------------------------------------------------
 
 
-def _replaying(session: Any, replay: str) -> Any:
+def _replaying(session: Any, replay: ReasoningReplay) -> Any:
     provider = Provider(
         PROVIDER.name,
         PROVIDER.env_var,
         PROVIDER.base_url,
-        reasoning_replay=(("fake-", replay),),  # ty: ignore[invalid-argument-type]
+        reasoning_replay=(("fake-", replay),),
     )
     session.ref = ModelRef(provider, "fake-1")
     return session

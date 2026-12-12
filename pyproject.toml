@@ -1,9 +1,9 @@
 [project]
   name            = "llm"
   version         = "0.1.0"
-  description     = "Add your description here"
+  description     = "Chat CLI and local web GUI for OpenAI-compatible models, with live web search and research evals"
   readme          = "README.md"
-  requires-python = ">=3.15"
+  requires-python = ">=3.14"
   license         = "MIT OR Apache-2.0"
   authors         = [{ name = "Krish Desai", email = "krishdesai7@gmail.com" }]
   dependencies    = [
@@ -24,11 +24,12 @@
 
 [dependency-groups]
   dev = [
+    "complexipy>=9.0.0",
     "pyrefly>=1.5.2",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
     "ty>=1.1",
-  ]
+]
 
 
 [build-system]
@@ -50,7 +51,6 @@
   infer-param-types-from-docstring = true
   strict-callable-subtyping        = true
   treat-all-caps-as-final          = true
-  permissive-ignores               = true
   errors.implicit-any-lambda       = false
 
 

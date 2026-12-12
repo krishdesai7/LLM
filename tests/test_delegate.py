@@ -87,7 +87,7 @@ def _stub_box() -> ToolBox:
 
 def _session(router: Router, **kwargs: Any) -> ChatSession:
     kwargs.setdefault("tools", _stub_box())
-    return ChatSession(ref=REF, client=router, **kwargs)  # ty: ignore[invalid-argument-type]
+    return ChatSession(ref=REF, client=router, **kwargs)
 
 
 def _one_delegation(child: Callable[[str, int], list[Any]] | None = None) -> Router:

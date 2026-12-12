@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import httpx
 
 if TYPE_CHECKING:
-    from httpx._models import Response
+    from httpx import Response
     from ty_extensions import AlwaysFalsy  # pyrefly: ignore[missing-import]
 
     from .registry import Provider

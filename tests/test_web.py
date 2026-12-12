@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import httpx
-import httpx._client
 import pytest
 
 from llm import web
@@ -12,8 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Any
 
-    from httpx._client import Client
-    from httpx._models import Request, Response
+    from httpx import Client, Request, Response
 
     from llm.web import FetchError
 
@@ -99,7 +97,7 @@ def _serve(
 ) -> None:
     """Point the fetcher at an in-process transport, bypassing DNS."""
     monkeypatch.setattr(web, "_assert_public", lambda _url: None)
-    real_client: type[httpx._client.Client] = httpx.Client
+    real_client: type[httpx.Client] = httpx.Client
 
     def client(**kwargs: Any) -> Client:
         kwargs["transport"] = httpx.MockTransport(handler)

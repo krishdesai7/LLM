@@ -21,6 +21,8 @@ from .registry import LLMError
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from prompt_toolkit.key_binding import KeyPressEvent
+
     from .chat import ChatSession, Delta
     from .registry import Registry
 
@@ -291,12 +293,12 @@ def _prompt_session() -> PromptSession[str]:
     bindings = KeyBindings()
 
     @bindings.add("enter")
-    def _submit(event: object) -> None:
-        event.current_buffer.validate_and_handle()  # ty: ignore[missing-attribute]
+    def _submit(event: KeyPressEvent) -> None:
+        event.current_buffer.validate_and_handle()
 
     @bindings.add("escape", "enter")
-    def _newline(event: object) -> None:
-        event.current_buffer.insert_text("\n")  # ty: ignore[missing-attribute]
+    def _newline(event: KeyPressEvent) -> None:
+        event.current_buffer.insert_text("\n")
 
     history = None
     try:
