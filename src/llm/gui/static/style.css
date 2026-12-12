@@ -479,16 +479,32 @@ button:hover {
 .chat-item {
 	display: flex;
 	align-items: center;
-	gap: 0.4rem;
+	gap: 0.2rem;
 	min-height: 2rem;
-	padding: 0.2rem 0.3rem 0.2rem 0.55rem;
+	padding: 0 0.3rem 0 0;
 	border-radius: var(--radius-sm);
 	font: 400 var(--fs-14) / 1.3 var(--sans);
 	color: var(--ink-2);
-	cursor: pointer;
 	transition:
 		background-color 0.2s ease,
 		color 0.2s ease;
+}
+.chat-item .chat-open {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 0.4rem;
+	padding: 0.2rem 0.2rem 0.2rem 0.55rem;
+	border: 0;
+	background: none;
+	text-align: left;
+	font: inherit;
+	color: inherit;
+}
+.chat-item .chat-open:hover {
+	color: inherit;
+	border-color: transparent;
 }
 .chat-item:hover {
 	background: var(--hover);
@@ -513,19 +529,24 @@ button:hover {
 	font-size: 0.6rem;
 }
 .chat-item .del {
-	visibility: hidden;
+	opacity: 0;
 	border: 0;
 	padding: 0 0.35rem;
 	font-size: var(--fs-16);
 	line-height: 1;
 	color: var(--faint);
+	transition:
+		opacity 0.15s ease,
+		color 0.2s ease;
 }
 .chat-item .del:hover {
 	color: var(--neg);
 }
 .chat-item:hover .del,
+.chat-item:focus-within .del,
+.chat-item .del:focus-visible,
 .chat-item .del.armed {
-	visibility: visible;
+	opacity: 1;
 }
 .chat-item .del.armed {
 	font-size: var(--fs-12);

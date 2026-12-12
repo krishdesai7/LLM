@@ -359,3 +359,113 @@ def test_old_or_unknown_depths_load_as_normal(
         handle.write(f'{{"type": "settings", "model": "fake/fake-1", {line}}}\n')
     settings = store.load(chat_id).settings
     assert (settings.web, settings.depth) == (True, "normal")
+
+
+def test_partial_assistant_text_and_reasoning_survive_incomplete_tools(
+    store: ChatStore,
+) -> None:
+    chat_id = store.create(SETTINGS)
+    store.append_message(chat_id, Message("user", "hi"))
+    store.append_message(
+        chat_id,
+        Message(
+            "assistant",
+            "Let me check that.",
+            [_call("c1"), _call("c2")],
+            reasoning="thinking hard",
+            reasoning_seconds=1.5,
+        ),
+    )
+    store.append_message(chat_id, Message("tool", "r1", tool_call_id="c1"))
+    loaded = store.load(chat_id).messages
+    assert [(m.role, m.content, m.tool_calls, m.reasoning) for m in loaded] == [
+        ("user", "hi", [], ""),
+        ("assistant", "Let me check that.", [], "thinking hard"),
+    ]
+
+
+def test_leading_blank_lines_and_damaged_initial_settings_recover(
+    store: ChatStore, tmp_path: Path
+) -> None:
+    root = tmp_path / "chats"
+    root.mkdir()
+    path = root / "recovered.jsonl"
+    path.write_text(
+        "\n\n"
+        '{"type": "meta", "id": "recovered", "created": 10.0}\n'
+        '{"type": "settings", "model": 123}\n'
+        '{"type": "settings", "model": "fake/fake-1", "web": true}\n'
+        '{"type": "message", "role": "user", "content": "hello"}\n',
+        encoding="utf-8",
+    )
+    loaded = store.load("recovered")
+    assert loaded.settings.model == "fake/fake-1"
+    assert loaded.settings.web is True
+    assert [m.content for m in loaded.messages] == ["hello"]
+
+
+def test_concurrent_appends_stay_valid_jsonl(store: ChatStore) -> None:
+    import threading
+
+    chat_id = store.create(SETTINGS)
+    errors: list[Exception] = []
+
+    def worker(idx: int) -> None:
+        try:
+            for j in range(10):
+                store.append_message(chat_id, Message("user", f"msg-{idx}-{j}"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+    assert not errors
+    assert len(store.load(chat_id).messages) == 40
+
+
+def test_non_finite_values_are_rejected(store: ChatStore) -> None:
+    chat_id = store.create(SETTINGS)
+    with pytest.raises(ValueError):
+        store.set_settings(chat_id, Settings("fake/fake-1", temperature=float("nan")))
+    with pytest.raises(ValueError, match="finite"):
+        store.add_spent(chat_id, float("inf"))
+
+
+def test_create_retries_on_id_collision(
+    store: ChatStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import llm.gui.store as store_mod
+
+    tokens = iter(["aaaaaa", "aaaaaa", "bbbbbb"])
+    monkeypatch.setattr(store_mod.secrets, "token_hex", lambda _n: next(tokens))
+    monkeypatch.setattr(store_mod.time, "strftime", lambda _fmt: "20260101T000000")
+    first = store.create(SETTINGS)
+    second = store.create(SETTINGS)
+    assert first != second
+    assert second.endswith("bbbbbb")
+
+
+def test_spent_of_uses_memory_cache_across_reads(
+    store: ChatStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import llm.gui.store as store_mod
+
+    parses = 0
+    real_parse = store_mod._parse
+
+    def counting_parse(path: Path) -> Any:
+        nonlocal parses
+        parses += 1
+        return real_parse(path)
+
+    monkeypatch.setattr(store_mod, "_parse", counting_parse)
+    chat_id = store.create(SETTINGS)
+    store.add_spent(chat_id, 0.25)
+    assert store.spent_of(chat_id) == pytest.approx(0.25)
+    assert store.spent_of(chat_id) == pytest.approx(0.25)
+    assert store.summary(chat_id).model == "fake/fake-1"
+    # summary() parses once at most for the unchanged file; spent_of never re-parsed.
+    assert parses <= 1

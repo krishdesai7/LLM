@@ -199,3 +199,39 @@ def test_an_unreadable_saved_state_is_ignored(store: ChatStore) -> None:
     meter.switch(MOONSHOT, chat)
     meter.settle(MOONSHOT)
     assert store.load(chat).spent == pytest.approx(1.0)
+
+
+def test_meter_writes_state_atomically_without_temp_files(store: ChatStore) -> None:
+    chat = store.create(Settings("moonshot/kimi-k3"))
+    meter = BalanceMeter(store, _Readings(10.0))
+    meter.switch(MOONSHOT, chat)
+    files = sorted(p.name for p in store.root.iterdir())
+    assert "meter.json" in files
+    assert not [name for name in files if name.endswith(".tmp")]
+
+
+def test_slow_provider_read_does_not_block_other_providers(store: ChatStore) -> None:
+    import threading
+
+    from llm.registry import Provider
+
+    other = Provider("other", "OTHER_KEY", "https://other.test/v1")
+    entered = threading.Event()
+    release = threading.Event()
+
+    def read(provider: Provider) -> balance.Balance | None:
+        if provider.name == "moonshot":
+            entered.set()
+            release.wait(timeout=2)
+            return balance.Balance(10.0, "USD")
+        return balance.Balance(5.0, "USD")
+
+    meter = BalanceMeter(store, read)
+    t = threading.Thread(target=meter.settle, args=(MOONSHOT,))
+    t.start()
+    assert entered.wait(timeout=2)
+    other_result = meter.settle(other)
+    assert other_result is not None
+    assert other_result.available == pytest.approx(5.0)
+    release.set()
+    t.join(timeout=2)

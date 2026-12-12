@@ -19,9 +19,11 @@ billing that lands after the page stops asking is caught at the next reading.
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .. import balance
@@ -60,27 +62,41 @@ class BalanceMeter:
         self._now = now
         self._path = store.root / "meter.json"
         self._accounts: dict[str, _Account] = self._load()
-        # Held across the network read, so two readings can never both charge
-        # the same drop.
         self._lock = threading.Lock()
+        # One lock per provider so network reads never block other providers or
+        # hold ``self._lock``, while still preventing double-charging a drop.
+        self._provider_locks: dict[str, threading.Lock] = {}
+
+    def _provider_lock(self, name: str) -> threading.Lock:
+        with self._lock:
+            return self._provider_locks.setdefault(name, threading.Lock())
 
     def switch(self, provider: Provider, chat_id: str) -> None:
         """``chat_id`` is about to spend: settle up, then charge it from now on."""
-        with self._lock:
-            self._settle(provider)
-            self._accounts.setdefault(provider.name, _Account()).owner = chat_id
-            self._save()
+        with self._provider_lock(provider.name):
+            reading = (self._read or balance.read)(provider)
+            with self._lock:
+                self._apply_reading_locked(provider.name, reading)
+                self._accounts.setdefault(provider.name, _Account()).owner = chat_id
+                self._save()
 
     def settle(self, provider: Provider) -> balance.Balance | None:
         """Read the balance, charging any drop since the last reading."""
-        with self._lock:
-            return self._settle(provider)
+        with self._provider_lock(provider.name):
+            reading = (self._read or balance.read)(provider)
+            if reading is None:
+                return None
+            with self._lock:
+                self._apply_reading_locked(provider.name, reading)
+                self._save()
+            return reading
 
-    def _settle(self, provider: Provider) -> balance.Balance | None:
-        reading = (self._read or balance.read)(provider)
+    def _apply_reading_locked(
+        self, provider_name: str, reading: balance.Balance | None
+    ) -> None:
         if reading is None:
-            return None
-        account = self._accounts.setdefault(provider.name, _Account())
+            return
+        account = self._accounts.setdefault(provider_name, _Account())
         if account.last is not None and account.owner is not None:
             drop = account.last - reading.available
             # a rise is a top-up, which nobody spent
@@ -91,8 +107,6 @@ class BalanceMeter:
                     account.owner = None
         account.last = reading.available
         account.at = self._now()
-        self._save()
-        return reading
 
     def _load(self) -> dict[str, _Account]:
         """Saved accounts recent enough to charge from; anything else is dropped."""
@@ -106,8 +120,21 @@ class BalanceMeter:
 
     def _save(self) -> None:
         data = {name: asdict(a) for name, a in self._accounts.items()}
+        tmp_path: Path | None = None
         try:
             self._store.root.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(json.dumps(data))
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._path.parent,
+                prefix=f".{self._path.stem}-",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                json.dump(data, handle)
+                handle.flush()
+            tmp_path.replace(self._path)
         except OSError:
-            pass  # cost tracking is best-effort; never fail a reply over it
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)  # cost tracking is best-effort

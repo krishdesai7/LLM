@@ -4,18 +4,22 @@ Every line is an object with a ``type``: ``meta`` (first line), ``settings``
 (written at creation and again whenever the user changes one; the latest
 wins), ``message``, or ``spent`` (money the chat cost, in the provider's
 currency, as measured by :mod:`llm.gui.meter`; the chat's cost is their sum).
-Appending never rewrites earlier bytes, so a crash can at worst truncate the
-last line, which loading ignores.
+Stream-only ``notice``, ``usage``, and ``error`` events live only on active
+:class:`~llm.gui.runs.ChatRun` buffers and are intentionally omitted from disk
+so reloaded LLM context stays clean. Appending never rewrites earlier bytes, so
+a crash can at worst truncate the last line, which loading ignores.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -81,17 +85,37 @@ class ChatStore:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        self._lock = threading.Lock()
+        self._chat_locks: dict[str, threading.Lock] = {}
         # path stem -> (mtime_ns, size) it was read at, and what it summarised to
         # (None: not a usable chat). Lets the sidebar skip files that didn't change.
         self._seen: dict[str, tuple[tuple[int, int], ChatSummary | None]] = {}
+        self._spent: dict[str, tuple[tuple[int, int], float]] = {}
+
+    def _lock_for(self, chat_id: str) -> threading.Lock:
+        with self._lock:
+            return self._chat_locks.setdefault(chat_id, threading.Lock())
 
     def create(self, settings: Settings) -> str:
         self.root.mkdir(parents=True, exist_ok=True)
-        chat_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}"
-        meta = {"type": "meta", "id": chat_id, "created": time.time()}
-        with self._path(chat_id).open("x", encoding="utf-8") as handle:
-            handle.write(_line(meta) + _line(_settings_to_dict(settings)))
-        return chat_id
+        payload = _line(_settings_to_dict(settings))
+        for _ in range(8):
+            chat_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}"
+            meta = {"type": "meta", "id": chat_id, "created": time.time()}
+            line = _line(meta) + payload
+            path = self._path(chat_id)
+            try:
+                with path.open("x", encoding="utf-8") as handle:
+                    handle.write(line)
+                    handle.flush()
+                    info = os.fstat(handle.fileno())
+            except FileExistsError:
+                continue
+            with self._lock:
+                self._spent[chat_id] = ((info.st_mtime_ns, info.st_size), 0.0)
+            return chat_id
+        msg = "could not allocate a unique chat id"
+        raise RuntimeError(msg)
 
     def append_message(self, chat_id: str, message: Message) -> None:
         self._append(chat_id, _message_to_dict(message))
@@ -100,13 +124,55 @@ class ChatStore:
         self._append(chat_id, _settings_to_dict(settings))
 
     def add_spent(self, chat_id: str, amount: float) -> None:
-        self._append(chat_id, {"type": "spent", "amount": amount})
+        if (
+            isinstance(amount, bool)
+            or not isinstance(amount, (int, float))
+            or not math.isfinite(amount)
+        ):
+            msg = f"spent amount must be a finite number, got {amount!r}"
+            raise ValueError(msg)
+        with self._lock_for(chat_id):
+            stamp = self._append_locked(chat_id, {"type": "spent", "amount": amount})
+            with self._lock:
+                if chat_id in self._spent:
+                    self._spent[chat_id] = (stamp, self._spent[chat_id][1] + amount)
+
+    def spent_of(self, chat_id: str) -> float:
+        """Total spent for ``chat_id``, reusing the cached value when unchanged."""
+        path = self._path(chat_id)
+        try:
+            info = path.stat()
+        except OSError:
+            raise ChatNotFoundError(chat_id) from None
+        stamp = (info.st_mtime_ns, info.st_size)
+        with self._lock:
+            cached = self._spent.get(chat_id)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+        return self.load(chat_id).spent
+
+    def summary(self, chat_id: str) -> ChatSummary:
+        """Metadata summary for ``chat_id``, cached by mtime/size."""
+        path = self._path(chat_id)
+        entry = self._entry(path)
+        if entry is None or entry[1] is None:
+            raise ChatNotFoundError(chat_id)
+        with self._lock:
+            self._seen[chat_id] = entry
+        return entry[1]
 
     def load(self, chat_id: str) -> StoredChat:
         path = self._path(chat_id)
-        stored = _parse(path) if path.is_file() else None
+        try:
+            info = path.stat()
+        except OSError:
+            raise ChatNotFoundError(chat_id) from None
+        stored = _parse(path)
         if stored is None:
             raise ChatNotFoundError(chat_id)
+        stamp = (info.st_mtime_ns, info.st_size)
+        with self._lock:
+            self._spent[chat_id] = (stamp, stored.spent)
         return stored
 
     def summaries(self) -> list[ChatSummary]:
@@ -115,13 +181,15 @@ class ChatStore:
         Only files whose size or mtime changed since the last call are re-read.
         """
         if not self.root.is_dir():
-            self._seen = {}
+            with self._lock:
+                self._seen = {}
             return []
         seen: dict[str, tuple[tuple[int, int], ChatSummary | None]] = {}
         for path in self.root.glob("*.jsonl"):
             if _ID.fullmatch(path.stem) and (entry := self._entry(path)) is not None:
                 seen[path.stem] = entry
-        self._seen = seen
+        with self._lock:
+            self._seen = seen
         found = [summary for _, summary in seen.values() if summary is not None]
         return sorted(found, key=lambda summary: summary.updated, reverse=True)
 
@@ -131,7 +199,8 @@ class ChatStore:
         except OSError:
             return None
         stamp = (info.st_mtime_ns, info.st_size)
-        known = self._seen.get(path.stem)
+        with self._lock:
+            known = self._seen.get(path.stem)
         if known is not None and known[0] == stamp:
             return known
         stored = _parse(path)
@@ -145,14 +214,22 @@ class ChatStore:
                 stored.settings.model,
             )
         )
+        if stored is not None:
+            with self._lock:
+                self._spent[path.stem] = (stamp, stored.spent)
         return stamp, summary
 
     def delete(self, chat_id: str) -> None:
         path = self._path(chat_id)
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            raise ChatNotFoundError(chat_id) from None
+        with self._lock_for(chat_id):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                raise ChatNotFoundError(chat_id) from None
+            with self._lock:
+                self._seen.pop(chat_id, None)
+                self._spent.pop(chat_id, None)
+                self._chat_locks.pop(chat_id, None)
 
     # -- internals ------------------------------------------------------------
 
@@ -162,20 +239,28 @@ class ChatStore:
         return self.root / f"{chat_id}.jsonl"
 
     def _append(self, chat_id: str, record: dict[str, Any]) -> None:
+        with self._lock_for(chat_id):
+            self._append_locked(chat_id, record)
+
+    def _append_locked(self, chat_id: str, record: dict[str, Any]) -> tuple[int, int]:
         path = self._path(chat_id)
         if not path.is_file():
             raise ChatNotFoundError(chat_id)
         # A crash mid-write leaves a line with no newline; start on a fresh line
         # rather than gluing this record onto the fragment.
         lead = "\n" if _ends_mid_line(path) else ""
+        encoded = lead + _line(record)
         with path.open("a", encoding="utf-8") as handle:
-            handle.write(lead + _line(record))
+            handle.write(encoded)
+            handle.flush()
+            info = os.fstat(handle.fileno())
+        return info.st_mtime_ns, info.st_size
 
 
 def _line(record: dict[str, Any]) -> str:
     # Lone surrogates (a split emoji pair from a provider) cannot be encoded;
-    # they become "?" instead of failing the write.
-    flat = json.dumps(record, ensure_ascii=False) + "\n"
+    # they become "?" instead of failing the write. Non-finite floats are rejected.
+    flat = json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
     return flat.encode("utf-8", errors="replace").decode("utf-8")
 
 
@@ -230,11 +315,19 @@ def _number(value: Any, default: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         msg = f"expected a number, got {type(value).__name__}"
         raise TypeError(msg)
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        msg = f"expected a finite number, got {value!r}"
+        raise ValueError(msg)
+    return result
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
 
 
 def _tool_call_from_dict(raw: Any) -> ToolCall:
@@ -295,21 +388,7 @@ def _parse(path: Path) -> StoredChat | None:
     except OSError:
         return None
 
-    meta: dict[str, Any] | None = None
-    body = _Body()
-    for number, raw in enumerate(text.splitlines()):
-        try:
-            record = json.loads(raw)
-            if number == 0:
-                if record["type"] != "meta":
-                    return None
-                meta = record
-            else:
-                body.take(record)
-        except ValueError, KeyError, TypeError:
-            if number == 0:
-                return None
-            continue  # a truncated or damaged line: skip it
+    meta, body = _fold_lines(text.splitlines())
     if meta is None or body.settings is None:
         return None
     return StoredChat(
@@ -324,6 +403,34 @@ def _parse(path: Path) -> StoredChat | None:
     )
 
 
+def _fold_lines(lines: list[str]) -> tuple[dict[str, Any] | None, _Body]:
+    meta: dict[str, Any] | None = None
+    body = _Body()
+    for raw in lines:
+        if not raw.strip():
+            continue
+        record = _load_object(raw)
+        if record is None:
+            if meta is None:
+                return None, body
+            continue
+        if meta is None:
+            if record.get("type") != "meta":
+                return None, body
+            meta = record
+        else:
+            body.safe_take(record)
+    return meta, body
+
+
+def _load_object(raw: str) -> dict[str, Any] | None:
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
 @dataclass(slots=True)
 class _Body:
     """What the lines after ``meta`` add up to."""
@@ -331,6 +438,12 @@ class _Body:
     settings: Settings | None = None
     messages: list[Message] = field(default_factory=list)
     spent: float = 0.0
+
+    def safe_take(self, record: dict[str, Any]) -> None:
+        try:
+            self.take(record)
+        except ValueError, KeyError, TypeError:
+            pass  # a truncated or damaged line: skip it
 
     def take(self, record: dict[str, Any]) -> None:
         """Fold in one record; raises on a damaged one, changing nothing."""
@@ -344,11 +457,12 @@ class _Body:
 
 
 def _without_dangling_tool_calls(messages: list[Message]) -> list[Message]:
-    """Drop every assistant tool request whose results are incomplete.
+    """Drop incomplete tool calls while keeping any partial assistant output.
 
     The API rejects a ``tool_calls`` message without a reply to each call, which
-    is what a stop or crash mid-tool-run leaves behind. Only that request and
-    its partial results go; messages after it (the user resumed) are kept.
+    is what a stop or crash mid-tool-run leaves behind. Complete tool runs are
+    kept; incomplete ones drop their unfulfilled ``tool_calls`` (keeping any
+    partial text or reasoning) and drop partial tool results.
     """
     kept: list[Message] = []
     index = 0
@@ -365,6 +479,8 @@ def _without_dangling_tool_calls(messages: list[Message]) -> list[Message]:
         answered = {result.tool_call_id for result in results}
         if {call.id for call in message.tool_calls} <= answered:
             kept.extend([message, *results])
+        elif message.content or message.reasoning:
+            kept.append(replace(message, tool_calls=[]))
     return kept
 
 

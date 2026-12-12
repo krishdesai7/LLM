@@ -388,3 +388,40 @@ def test_a_run_with_a_listener_is_not_reaped_even_if_its_page_is_silent(
     assert asyncio.run(watch()) == (False, True)
     client.gates[0, 1].set()
     _collect(run)
+
+
+def test_reap_evicts_finished_runs_and_stale_beats(
+    chat_id: str, store: ChatStore
+) -> None:
+    now = [0.0]
+    runs = RunManager(grace_seconds=10.0, clock=lambda: now[0])
+    runs.heartbeat("stale-page")
+    run = runs.start(
+        chat_id, _session(FakeClient([default_round()])), store, "hi", "p1"
+    )
+    _collect(run)
+    now[0] = 100.0
+    runs.reap()
+    assert chat_id not in runs._runs
+    assert "stale-page" not in runs._beats
+
+
+def test_user_message_persists_synchronously_on_start(
+    chat_id: str, store: ChatStore
+) -> None:
+    import threading
+
+    run = ChatRun(
+        chat_id, _session(FakeClient([default_round()])), store, "first!", "p1"
+    )
+    started = threading.Event()
+
+    def wait_thread() -> None:
+        started.wait(timeout=2)
+
+    run._thread = threading.Thread(target=wait_thread, daemon=True)
+    run.start()
+    # Even before worker executes anything, user prompt is already saved on disk.
+    assert [m.content for m in store.load(chat_id).messages] == ["first!"]
+    started.set()
+    run._thread.join(timeout=2)

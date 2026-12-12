@@ -43,7 +43,8 @@ class ChatRun:
     Events are dicts with a ``seq`` (their index in :attr:`events`) and a
     ``type``: ``text``, ``reasoning``, ``tool_call``, ``tool_result`` or
     ``notice`` (each with ``text``), then optionally ``usage`` and ``error``,
-    and always a last ``done``.
+    and always a last ``done``. Notice/usage/error events are intentionally
+    ephemeral live-stream telemetry and are not written to ``store``.
     """
 
     def __init__(
@@ -53,12 +54,18 @@ class ChatRun:
         store: ChatStore,
         prompt: str,
         owner: str,
+        *,
+        prepare: Callable[[], None] | None = None,
     ) -> None:
         self.chat_id = chat_id
         self.session = session
         self.store = store
         self.prompt = prompt
         self.owner = owner
+        self._prepare = prepare
+        self._prepare_thread: threading.Thread | None = None
+        self._user_persisted = False
+        self._startup_error: Exception | None = None
         self.events: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
@@ -84,7 +91,27 @@ class ChatRun:
             return self._listeners > 0
 
     def start(self) -> None:
+        try:
+            self.store.append_message(self.chat_id, Message("user", self.prompt))
+            self._user_persisted = True
+        # ruff: ignore[blind-except] - worker emits error and done events instead
+        except Exception as exc:
+            self._startup_error = exc
+        if self._prepare is not None:
+            self._prepare_thread = threading.Thread(
+                target=self._run_prepare, name=f"prepare-{self.chat_id}", daemon=True
+            )
+            self._prepare_thread.start()
         self._thread.start()
+
+    def _run_prepare(self) -> None:
+        if self._prepare is None:
+            return
+        try:
+            self._prepare()
+        # ruff: ignore[blind-except] - cost preflight must not break reply completion
+        except Exception:
+            pass
 
     def cancel(self) -> None:
         """Stop after the next streamed fragment; what arrived is kept."""
@@ -123,24 +150,44 @@ class ChatRun:
 
     def _work(self) -> None:
         session = self.session
-        persisted = len(session.messages) + 1  # the user message, saved below
+        persisted = len(session.messages) + (1 if self._user_persisted else 0)
+        started_at = time.monotonic()
         try:
-            self.store.append_message(self.chat_id, Message("user", self.prompt))
+            if self._startup_error is not None:
+                raise self._startup_error
             with (
                 reddit.cancel_on(self._cancel),
                 closing(session.stream(self.prompt)) as stream,
             ):
                 for delta in stream:
-                    self._emit({"type": delta.kind, "text": delta.text})
+                    event: dict[str, Any] = {
+                        "type": delta.kind,
+                        "text": delta.text,
+                    }
+                    if delta.kind in ("reasoning", "text", "tool_call", "error"):
+                        event["at"] = round(time.monotonic() - started_at, 3)
+                    self._emit(event)
                     if delta.kind not in ("text", "reasoning"):
                         persisted = self._flush(persisted)
                     if self._cancel.is_set():
                         break
         except (OpenAIError, LLMError) as exc:
-            self._emit({"type": "error", "text": f"{type(exc).__name__}: {exc}"})
+            self._emit(
+                {
+                    "type": "error",
+                    "text": f"{type(exc).__name__}: {exc}",
+                    "at": round(time.monotonic() - started_at, 3),
+                }
+            )
         # ruff: ignore[blind-except] - a worker must always end with `done`
         except Exception as exc:
-            self._emit({"type": "error", "text": f"{type(exc).__name__}: {exc}"})
+            self._emit(
+                {
+                    "type": "error",
+                    "text": f"{type(exc).__name__}: {exc}",
+                    "at": round(time.monotonic() - started_at, 3),
+                }
+            )
         finally:
             self._finish(persisted)
 
@@ -153,6 +200,8 @@ class ChatRun:
         except Exception as exc:
             self._emit({"type": "error", "text": f"could not save chat: {exc}"})
         finally:
+            if self._prepare_thread is not None:
+                self._prepare_thread.join(timeout=10.0)
             usage = self.session.last_usage
             if usage is not None and usage.total:
                 self._emit(
@@ -224,12 +273,14 @@ class RunManager:
         store: ChatStore,
         prompt: str,
         owner: str,
+        *,
+        prepare: Callable[[], None] | None = None,
     ) -> ChatRun:
         with self._lock:
             current = self._runs.get(chat_id)
             if current is not None and not current.finished:
                 raise RunBusyError(chat_id)
-            run = ChatRun(chat_id, session, store, prompt, owner)
+            run = ChatRun(chat_id, session, store, prompt, owner, prepare=prepare)
             self._runs[chat_id] = run
             self._beats[owner] = self._clock()
         run.start()
@@ -250,18 +301,38 @@ class RunManager:
             self._beats[owner] = self._clock()
 
     def reap(self) -> None:
-        """Cancel replies whose page has not been heard from within the grace."""
+        """Cancel orphaned replies and evict finished runs and stale beats."""
         now = self._clock()
         with self._lock:
-            runs = [run for run in self._runs.values() if not run.finished]
+            active = [
+                (run, run.owner) for run in self._runs.values() if not run.finished
+            ]
             beats = dict(self._beats)
-        for run in runs:
+            self._evict_locked(now)
+        for run, owner in active:
             if run.listening:
                 continue  # a page with the stream open is there, timers or not
-            if now - beats.get(run.owner, 0.0) > self._grace:
+            if now - beats.get(owner, 0.0) > self._grace:
                 run.cancel()
+
+    def _evict_locked(self, now: float) -> None:
+        finished = [
+            cid for cid, run in self._runs.items() if run.finished and not run.listening
+        ]
+        for cid in finished:
+            del self._runs[cid]
+        active_owners = {run.owner for run in self._runs.values() if not run.finished}
+        stale_after = max(self._grace * 4, 60.0)
+        stale_owners = [
+            owner
+            for owner, seen_at in self._beats.items()
+            if owner not in active_owners and now - seen_at > stale_after
+        ]
+        for owner in stale_owners:
+            del self._beats[owner]
 
     def adopt(self, run: ChatRun, owner: str) -> None:
         """Hand a reply to the page that has just attached to it."""
-        run.owner = owner
-        self.heartbeat(owner)
+        with self._lock:
+            run.owner = owner
+            self._beats[owner] = self._clock()

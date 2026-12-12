@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -67,6 +69,10 @@ class OwnerBody:
     owner: str
 
 
+MAX_CACHED_SESSIONS = 32
+SESSION_IDLE_SECONDS = 1800.0
+
+
 class Hub:
     """Shared state: the registry, the store, and one live session per chat."""
 
@@ -83,42 +89,92 @@ class Hub:
         self.reap_interval = reap_interval
         self.meter = BalanceMeter(store)
         self._sessions: dict[str, ChatSession] = {}
+        self._last_used: dict[str, float] = {}
+        self._chat_locks: dict[str, threading.RLock] = {}
         self._lock = threading.Lock()
+
+    def chat_lock(self, chat_id: str) -> threading.RLock:
+        with self._lock:
+            return self._chat_locks.setdefault(chat_id, threading.RLock())
 
     def session(self, chat_id: str) -> ChatSession:
         """The chat's live session, resuming it from disk on first use."""
+        now = time.monotonic()
         with self._lock:
             cached = self._sessions.get(chat_id)
-        if cached is not None:
-            return cached
+            if cached is not None:
+                self._last_used[chat_id] = now
+                return cached
         built = _llm(lambda: build_session(self.registry, self.store.load(chat_id)))
         with self._lock:
-            return self._sessions.setdefault(chat_id, built)
+            session = self._sessions.setdefault(chat_id, built)
+            self._last_used[chat_id] = now
+            return session
 
     def reconfigure(self, stored: StoredChat, settings: Settings) -> None:
         """Apply ``settings`` to the chat's session, or raise 400 and change nothing."""
-        with self._lock:
-            session = self._sessions.get(stored.id)
-        if session is not None:
-            _llm(lambda: apply_settings(session, self.registry, settings))
-            return
-        built = _llm(
-            lambda: build_session(self.registry, replace(stored, settings=settings))
-        )
-        with self._lock:
-            self._sessions.setdefault(stored.id, built)
+        with self.chat_lock(stored.id):
+            with self._lock:
+                session = self._sessions.get(stored.id)
+            if session is not None:
+                _llm(lambda: apply_settings(session, self.registry, settings))
+                with self._lock:
+                    self._last_used[stored.id] = time.monotonic()
+                return
+            built = _llm(
+                lambda: build_session(self.registry, replace(stored, settings=settings))
+            )
+            with self._lock:
+                self._sessions[stored.id] = built
+                self._last_used[stored.id] = time.monotonic()
 
-    def account_of(self, stored: StoredChat) -> Provider | None:
-        """The provider whose balance this chat spends, if it reports one."""
+    def account_for_model(self, model: str) -> Provider | None:
+        """The provider whose balance ``model`` spends, if it reports one."""
         try:
-            provider = self.registry.resolve(stored.settings.model).provider
+            provider = self.registry.resolve(model).provider
         except LLMError:
             return None
         return provider if balance.supports(provider) else None
 
+    def account_of(self, stored: StoredChat) -> Provider | None:
+        """The provider whose balance this chat spends, if it reports one."""
+        return self.account_for_model(stored.settings.model)
+
+    def evict_idle(
+        self,
+        *,
+        max_sessions: int = MAX_CACHED_SESSIONS,
+        ttl: float = SESSION_IDLE_SECONDS,
+    ) -> None:
+        """Drop inactive non-running sessions from memory."""
+        running = self.runs.running_ids()
+        cutoff = time.monotonic() - ttl
+        with self._lock:
+            expired = [
+                cid
+                for cid, ts in self._last_used.items()
+                if cid not in running and ts < cutoff
+            ]
+            for cid in expired:
+                self._sessions.pop(cid, None)
+                self._last_used.pop(cid, None)
+            idle = [
+                (ts, cid)
+                for cid, ts in self._last_used.items()
+                if cid not in running and cid in self._sessions
+            ]
+            if len(self._sessions) > max_sessions:
+                idle.sort()
+                excess = len(self._sessions) - max_sessions
+                for _, cid in idle[:excess]:
+                    self._sessions.pop(cid, None)
+                    self._last_used.pop(cid, None)
+
     def forget(self, chat_id: str) -> None:
         with self._lock:
             self._sessions.pop(chat_id, None)
+            self._last_used.pop(chat_id, None)
+            self._chat_locks.pop(chat_id, None)
 
 
 def create_app(
@@ -230,11 +286,12 @@ def get_chat(chat_id: FromPath[str], state: State) -> dict[str, Any]:
 @delete("/api/chats/{chat_id:str}", status_code=204, sync_to_thread=True)
 def delete_chat(chat_id: FromPath[str], state: State) -> None:
     hub: Hub = state.hub
-    hub.store.load(chat_id)  # 404 for anything that is not a chat
-    if (run := hub.runs.get(chat_id)) is not None:
-        run.cancel()
+    with hub.chat_lock(chat_id):
+        hub.store.load(chat_id)  # 404 for anything that is not a chat
+        if (run := hub.runs.get(chat_id)) is not None:
+            run.cancel()
+        hub.store.delete(chat_id)
     hub.forget(chat_id)
-    hub.store.delete(chat_id)
 
 
 @put("/api/chats/{chat_id:str}/settings", status_code=204, sync_to_thread=True)
@@ -242,12 +299,13 @@ def put_settings(
     chat_id: FromPath[str], data: JSONBody[SettingsBody], state: State
 ) -> None:
     hub: Hub = state.hub
-    stored = hub.store.load(chat_id)
-    if hub.runs.get(chat_id) is not None:
-        raise HTTPException(status_code=409, detail="a reply is in progress")
-    settings = _settings_of(data, hub.registry)
-    hub.reconfigure(stored, settings)
-    hub.store.set_settings(chat_id, settings)
+    with hub.chat_lock(chat_id):
+        stored = hub.store.load(chat_id)
+        if hub.runs.get(chat_id) is not None:
+            raise HTTPException(status_code=409, detail="a reply is in progress")
+        settings = _settings_of(data, hub.registry)
+        hub.reconfigure(stored, settings)
+        hub.store.set_settings(chat_id, settings)
 
 
 # -- replies ----------------------------------------------------------------------
@@ -258,19 +316,22 @@ def reply(
     chat_id: FromPath[str], data: JSONBody[ReplyBody], state: State
 ) -> ServerSentEvent:
     hub: Hub = state.hub
-    stored = hub.store.load(chat_id)  # 404 first
-    prompt = data.prompt.strip()
-    if not prompt:
-        raise ClientException(detail="the prompt is empty")
-    session = hub.session(chat_id)
-    if hub.runs.get(chat_id) is None and (account := hub.account_of(stored)):
-        hub.meter.switch(account, chat_id)
-    try:
-        run = hub.runs.start(chat_id, session, hub.store, prompt, data.owner)
-    except RunBusyError:
-        raise HTTPException(
-            status_code=409, detail="a reply is already in progress"
-        ) from None
+    with hub.chat_lock(chat_id):
+        stored = hub.store.load(chat_id)  # 404 first
+        prompt = data.prompt.strip()
+        if not prompt:
+            raise ClientException(detail="the prompt is empty")
+        session = hub.session(chat_id)
+        account = hub.account_of(stored)
+        prepare = (lambda: hub.meter.switch(account, chat_id)) if account else None
+        try:
+            run = hub.runs.start(
+                chat_id, session, hub.store, prompt, data.owner, prepare=prepare
+            )
+        except RunBusyError:
+            raise HTTPException(
+                status_code=409, detail="a reply is already in progress"
+            ) from None
     return ServerSentEvent(_sse(run, 0))
 
 
@@ -278,13 +339,13 @@ def reply(
 def chat_cost(chat_id: FromPath[str], state: State) -> dict[str, Any]:
     """What the chat has cost so far, by its provider's balance; see meter.py."""
     hub: Hub = state.hub
-    account = hub.account_of(hub.store.load(chat_id))
+    account = hub.account_for_model(hub.store.summary(chat_id).model)
     if account is None:
         return {"tracked": False}
     reading = hub.meter.settle(account)
     return {
         "tracked": True,
-        "spent": hub.store.load(chat_id).spent,  # after settling, which may add
+        "spent": hub.store.spent_of(chat_id),
         "balance": None if reading is None else reading.available,
         "currency": None if reading is None else reading.currency,
     }
@@ -347,6 +408,7 @@ async def _reaper(app: Litestar) -> AsyncGenerator[None]:
         while True:
             await asyncio.sleep(hub.reap_interval)
             hub.runs.reap()
+            hub.evict_idle()
 
     task = asyncio.create_task(sweep())
     try:
@@ -375,11 +437,14 @@ def _settings_of(data: SettingsBody, registry: Registry) -> Settings:
     model = data.model or registry.default_model
     if not model:
         raise ClientException(detail="no model given and no default_model is set")
+    temp = data.temperature
+    if temp is not None and (isinstance(temp, bool) or not math.isfinite(temp)):
+        raise ClientException(detail="temperature must be a finite number")
     try:
         level = depth.parse(data.depth)
     except ValueError as exc:
         raise ClientException(detail=str(exc)) from exc
-    return Settings(model, data.system, data.temperature, data.web, level)
+    return Settings(model, data.system, temp, data.web, level)
 
 
 async def _sse(run: ChatRun, after: int) -> AsyncGenerator[str]:

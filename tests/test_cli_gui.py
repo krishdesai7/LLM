@@ -148,4 +148,23 @@ def test_a_port_still_in_time_wait_is_not_reported_busy() -> None:
             accepted, _ = server.accept()
             accepted.close()  # the server side closes first, so it holds TIME_WAIT
             client.recv(1)
+
+
+def test_app_factory_reuses_passed_registry_without_reloading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = _free_port()
+    registry = Registry.load()
+    loads = 0
+    real_load = Registry.load
+
+    def counting_load(*args: Any, **kwargs: Any) -> Registry:
+        nonlocal loads
+        loads += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(Registry, "load", counting_load)
+    monkeypatch.setattr(launch, "_run_server", lambda _port: launch.app_factory())
+    launch.serve(registry, model=None, port=port, open_browser=False)
+    assert loads == 0
     launch._ensure_free(port)

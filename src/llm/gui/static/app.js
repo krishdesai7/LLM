@@ -39,8 +39,8 @@ const els = {
   dialog: $("settings"),
   form: $("settings-form"),
   provider: $("set-provider"),
-  modelSelect: $("set-model"),
-  modelTyped: $("set-model-typed"),
+  modelInput: $("set-model"),
+  modelList: $("set-model-list"),
   system: $("set-system"),
   temperature: $("set-temperature"),
   problem: $("set-problem"),
@@ -56,6 +56,7 @@ const state = {
   turn: null, // Turn receiving live events for the open chat
   abort: null, // AbortController of the stream shown in this page
   sending: false, // a prompt is being sent but its stream hasn't started
+  openToken: 0, // invalidated on every chat switch/new chat so stale GETs cannot clobber the view
   armed: null, // chat id whose delete button has been clicked once
   costUntil: 0, // keep reading the balance until then (ms): billing lands minutes late
   showWork: loadShowWork(), // Thinking on: thinking, tool calls and narration all shown
@@ -178,7 +179,7 @@ function flash(message) {
 }
 
 function seconds(value) {
-  if (!value) return "";
+  if (!value || value < 0.005) return "";
   return value < 1 ? "<1s" : `${Math.round(value)}s`;
 }
 
@@ -202,6 +203,24 @@ function keepingPinned(change) {
 
 // -- one assistant turn -------------------------------------------------------------
 
+function stripRecoveredCallText(text) {
+  let out = text
+    .replace(/<\|tool_calls_section_begin\|>[\s\S]*$/u, "")
+    .replace(/<\|tool_call_begin\|>[\s\S]*$/u, "")
+    .replace(/<\uff5ctool\u2581[\s\S]*$/u, "")
+    .replace(/<tool_call>[\s\S]*<\/tool_call>/g, "")
+    .trimEnd();
+  out = out.replace(/(?:^|\n)```[\w-]*[ \t]*\n[\s\S]*?\n```\s*$/u, "").trimEnd();
+  out = out.replace(/(?:^|\n)[ \t]*[\[{][\s\S]*$/u, "").trimEnd();
+  out = out.replace(/(?:^|\n)[ \t`]*[\w.-]+\(\{[\s\S]*$/u, "").trimEnd();
+  return out;
+}
+
+function splitTaggedText(text) {
+  const match = /^\[([^\]]+)\]\s+(.*)$/s.exec(text);
+  return match ? { label: match[1], body: match[2] } : null;
+}
+
 class Turn {
   constructor(parent) {
     this.root = el("div", "turn");
@@ -217,7 +236,8 @@ class Turn {
     parent.append(this.root);
     this.think = null; // the thinking block still receiving text
     this.answer = null; // the answer segment still receiving text
-    this.tool = null; // the last tool row, awaiting its result
+    this.openCalls = []; // parent tool rows awaiting their results in order
+    this.delegateCalls = []; // parent delegate rows paired by [label] or FIFO
     this.calls = 0;
     this.running = true;
   }
@@ -237,19 +257,19 @@ class Turn {
 
   handle(event) {
     switch (event.type) {
-      case "reasoning": return this.reasoning(event.text);
-      case "text": return this.text(event.text);
-      case "tool_call": return this.toolCall(event.text);
+      case "reasoning": return this.reasoning(event.text, event.at);
+      case "text": return this.text(event.text, event.at);
+      case "tool_call": return this.toolCall(event.text, event.at);
       case "tool_result": return this.toolResult(event.text);
-      case "notice": return void this.root.append(el("div", "notice", event.text));
+      case "notice": return this.notice(event.text);
       case "usage":
         return void this.root.append(el("div", "usage", `${event.prompt} in / ${event.completion} out`));
-      case "error": return this.error(event.text);
-      case "done": return this.finish();
+      case "error": return this.error(event.text, event.at);
+      case "done": return this.finish(event.at);
     }
   }
 
-  reasoning(text) {
+  reasoning(text, at) {
     this.closeAnswer();
     if (!this.think) {
       this.markInterim();
@@ -259,69 +279,118 @@ class Turn {
       const body = el("div", "body");
       details.append(summary, body);
       this.root.append(details);
-      this.think = { details, summary, body, started: performance.now() };
+      this.think = {
+        details,
+        summary,
+        body,
+        started: performance.now(),
+        startedAt: typeof at === "number" ? at : null,
+      };
       this.updateWork();
     }
     this.think.body.textContent += text;
   }
 
-  closeThinking() {
+  closeThinking(at) {
     const think = this.think;
     if (!think) return;
-    const took = (performance.now() - think.started) / 1000;
-    think.summary.textContent = `Thinking · ${seconds(took)}`;
+    const took = typeof at === "number" && typeof think.startedAt === "number"
+      ? Math.max(0, at - think.startedAt)
+      : (performance.now() - think.started) / 1000;
+    const dur = seconds(took);
+    think.summary.textContent = dur ? `Thinking · ${dur}` : "Thinking";
     think.details.open = state.showWork; // otherwise the answer is what you came for
     this.think = null;
   }
 
-  text(text) {
-    this.closeThinking();
+  text(text, at) {
+    this.closeThinking(at);
     if (!this.answer) {
-      this.answer = { div: el("div", "answer"), text: "", scheduled: false };
+      this.answer = { div: el("div", "answer"), text: "", rafId: 0 };
       this.root.append(this.answer.div);
     }
     const answer = this.answer;
     answer.text += text;
-    if (!answer.scheduled) {
-      answer.scheduled = true;
-      requestAnimationFrame(() => {
-        answer.scheduled = false;
+    if (!answer.rafId) {
+      answer.rafId = requestAnimationFrame(() => {
+        answer.rafId = 0;
         keepingPinned(() => fillMarkdown(answer.div, answer.text));
       });
     }
   }
 
+  cancelScheduledRender() {
+    if (this.answer?.rafId) {
+      cancelAnimationFrame(this.answer.rafId);
+      this.answer.rafId = 0;
+    }
+  }
+
   closeAnswer() {
     if (!this.answer) return;
+    this.cancelScheduledRender();
     fillMarkdown(this.answer.div, this.answer.text);
     this.answer = null;
   }
 
-  toolCall(text) {
-    this.closeThinking();
+  notice(text) {
+    if (text.startsWith("the reply wrote a tool call as text that couldn't be read") && this.answer) {
+      this.cancelScheduledRender();
+      this.answer.div.remove();
+      this.answer = null;
+    } else if (text.startsWith("recovered ") && this.answer) {
+      this.answer.text = stripRecoveredCallText(this.answer.text);
+      if (!this.answer.text) {
+        this.cancelScheduledRender();
+        this.answer.div.remove();
+        this.answer = null;
+      } else {
+        this.closeAnswer();
+      }
+    }
+    this.root.append(el("div", "notice", text));
+  }
+
+  toolCall(text, at) {
+    this.closeThinking(at);
     this.closeAnswer();
     this.markInterim();
     const row = el("div", "tool", text);
     this.root.append(row);
-    this.tool = row;
+    if (!splitTaggedText(text)) {
+      if (text.startsWith("delegate(")) this.delegateCalls.push({ text, row });
+      else this.openCalls.push(row);
+    }
     this.calls += 1;
     this.updateWork();
     return row;
   }
 
   toolResult(text) {
-    if (!this.tool) return;
-    this.tool.append(el("span", "result", `↳ ${text}`));
-    this.tool = null;
+    const tagged = splitTaggedText(text);
+    if (tagged && this.delegateCalls.length > 0) {
+      const needle = tagged.label.replace(/…$/, "");
+      let index = needle === "delegate"
+        ? -1
+        : this.delegateCalls.findIndex((entry) => entry.text.includes(needle));
+      if (index === -1) index = 0;
+      const [matched] = this.delegateCalls.splice(index, 1);
+      matched.row.append(el("span", "result", `↳ ${text}`));
+      return;
+    }
+    const row = this.openCalls.shift();
+    if (!row) return;
+    row.append(el("span", "result", `↳ ${text}`));
   }
 
-  error(text) {
-    this.closeThinking();
+  error(text, at) {
+    this.closeThinking(at);
+    this.closeAnswer();
     this.root.append(el("div", "error", text));
   }
 
-  finish() {
-    this.closeThinking();
+  finish(at) {
+    this.closeThinking(at);
     this.closeAnswer();
     this.running = false;
     this.updateWork();
@@ -381,20 +450,29 @@ async function readEvents(body, onEvent) {
   const decoder = new TextDecoder();
   let buffer = "";
   let sawDone = false;
+  const drain = (blocks) => {
+    for (const block of blocks) {
+      const data = block
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n");
+      if (!data) continue;
+      const event = JSON.parse(data);
+      if (event.type === "done") sawDone = true;
+      onEvent(event);
+    }
+  };
   for (; ;) {
     const { value, done } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const blocks = buffer.split(/\r?\n\r?\n/);
     buffer = blocks.pop();
-    for (const block of blocks) {
-      const data = block.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-      if (!data) continue;
-      const event = JSON.parse(data);
-      if (event.type === "done") sawDone = true;
-      onEvent(event);
-    }
+    drain(blocks);
   }
+  buffer += decoder.decode();
+  if (buffer.trim()) drain(buffer.split(/\r?\n\r?\n/));
   return sawDone;
 }
 
@@ -456,14 +534,17 @@ function setBusy(busy) {
 // -- chats --------------------------------------------------------------------------
 
 async function openChat(id) {
+  const token = ++state.openToken;
   detach();
   let chat;
   try {
     chat = await getJSON(`/api/chats/${encodeURIComponent(id)}`);
   } catch (error) {
+    if (state.openToken !== token) return;
     flash(error.message);
     return refreshChats();
   }
+  if (state.openToken !== token) return;
   state.chat = { id: chat.id, settings: chat.settings, running: chat.running };
   state.draft = { ...state.draft, model: chat.settings.model };
   updateHeader();
@@ -484,10 +565,11 @@ async function openChat(id) {
 
   state.turn = new Turn(els.column);
   const missed = await follow(`/api/chats/${encodeURIComponent(id)}/attach`, { after: 0, owner: OWNER });
-  if (missed) return openChat(id); // it finished in the meantime: show it from disk
+  if (missed && state.openToken === token) return openChat(id); // it finished in the meantime: show it from disk
 }
 
 function newChat() {
+  state.openToken += 1;
   detach();
   state.chat = null;
   state.turn = null;
@@ -522,6 +604,7 @@ async function send() {
 }
 
 async function sendPrompt(prompt) {
+  state.openToken += 1;
   try {
     if (!state.chat) await createChat();
   } catch (error) {
@@ -603,18 +686,21 @@ function renderSidebar() {
 
 function chatItem(chat) {
   const item = el("div", `chat-item${state.chat?.id === chat.id ? " on" : ""}`);
-  item.append(el("span", "title", chat.title));
-  if (chat.running) item.append(el("span", "busy", "●"));
+  const open = el("button", "chat-open");
+  open.type = "button";
+  open.append(el("span", "title", chat.title));
+  if (chat.running) open.append(el("span", "busy", "●"));
+  open.addEventListener("click", () => openChat(chat.id));
   const del = el("button", "del", state.armed === chat.id ? "Delete?" : "×");
   del.type = "button";
   del.title = "Delete this chat";
+  del.setAttribute("aria-label", state.armed === chat.id ? `Confirm delete ${chat.title}` : `Delete ${chat.title}`);
   if (state.armed === chat.id) del.classList.add("armed");
   del.addEventListener("click", (event) => {
     event.stopPropagation();
     removeChat(chat.id);
   });
-  item.append(del);
-  item.addEventListener("click", () => openChat(chat.id));
+  item.append(open, del);
   return item;
 }
 
@@ -729,7 +815,9 @@ async function refreshCost() {
 
 function money(amount, currency) {
   const symbol = currency === "CNY" ? "¥" : "$";
-  return symbol + amount.toFixed(amount < 1 ? 4 : 2);
+  const sign = amount < 0 ? "-" : "";
+  const abs = Math.abs(amount);
+  return `${sign}${symbol}${abs.toFixed(abs < 1 ? 4 : 2)}`;
 }
 
 const capitalised = (name) => name[0].toUpperCase() + name.slice(1);
@@ -776,55 +864,66 @@ function openSettings(problem) {
   const settings = currentSettings();
   const [head, ...rest] = settings.model.split("/");
   const known = state.info.providers.some((p) => p.name === head);
+  const auto = el("option", "", "Auto / alias (no prefix)");
+  auto.value = "";
   els.provider.replaceChildren(
+    auto,
     ...state.info.providers.map((p) => {
       const option = el("option", "", p.ready ? p.title : `${p.title} (no key)`);
       option.value = p.name;
       return option;
     }),
   );
-  els.provider.value = known ? head : (state.info.providers.find((p) => p.ready)?.name ?? "");
+  if (known) els.provider.value = head;
+  else if (!settings.model) els.provider.value = state.info.providers.find((p) => p.ready)?.name ?? "";
+  else els.provider.value = "";
   const current = known ? rest.join("/") : settings.model;
   els.system.value = settings.system ?? "";
   els.temperature.value = settings.temperature ?? "";
   els.problem.hidden = !problem;
   els.problem.textContent = problem ?? "";
-  loadModelOptions(current);
+  loadModelOptions(current, { autoFill: !current });
   els.dialog.showModal();
 }
 
-// A plain dropdown of the provider's models. A text box stands in only when the
-// provider can't list them (no key, or the request failed).
-async function loadModelOptions(current = "") {
+// A filterable text input backed by the provider's model datalist so custom
+// model ids and aliases remain directly enterable even when a list is returned.
+async function loadModelOptions(current = "", { autoFill = false } = {}) {
   const provider = els.provider.value;
-  showModelChoice([], current);
+  showModelChoice([], current, { autoFill: false });
   if (!provider) return;
   let ids = [];
   try {
     ids = await getJSON(`/api/models/${encodeURIComponent(provider)}`);
   } catch {
-    // the text box it is
+    // keep the datalist empty
   }
   if (els.provider.value !== provider) return; // changed while loading
-  showModelChoice(ids, current);
+  showModelChoice(ids, current, { autoFill });
 }
 
-function showModelChoice(ids, current) {
-  const listed = ids.length > 0;
-  els.modelSelect.hidden = !listed;
-  els.modelTyped.hidden = listed;
-  els.modelTyped.value = current;
-  // A model the list lacks (an older chat's, say) stays choosable.
-  const names = current && listed && !ids.includes(current) ? [current, ...ids] : ids;
-  els.modelSelect.replaceChildren(...names.map((id) => { const o = el("option", "", id); o.value = id; return o; }));
-  if (listed) els.modelSelect.value = names.includes(current) ? current : names[0];
+function showModelChoice(ids, current, { autoFill = false } = {}) {
+  els.modelList.replaceChildren(...ids.map((id) => {
+    const option = el("option");
+    option.value = id;
+    return option;
+  }));
+  if (current) els.modelInput.value = current;
+  else if (autoFill && ids.length > 0) els.modelInput.value = ids[0];
+  else els.modelInput.value = "";
 }
 
 async function saveSettings(event) {
   event.preventDefault();
-  const typed = (els.modelSelect.hidden ? els.modelTyped.value : els.modelSelect.value).trim();
+  const typed = els.modelInput.value.trim();
   const model = typed.includes("/") || !els.provider.value ? typed : `${els.provider.value}/${typed}`;
-  const temperature = els.temperature.value === "" ? null : Number(els.temperature.value);
+  const rawTemp = els.temperature.value.trim();
+  const temperature = rawTemp === "" ? null : Number(rawTemp);
+  if (temperature !== null && !Number.isFinite(temperature)) {
+    els.problem.hidden = false;
+    els.problem.textContent = "Temperature must be a finite number.";
+    return;
+  }
   const next = { model, system: els.system.value.trim() || null, temperature, web: currentSettings().web, depth: currentSettings().depth };
   if (!model) {
     els.problem.hidden = false;
@@ -888,7 +987,7 @@ els.column.addEventListener("click", (event) => {
   if (button) copyCode(button);
 });
 els.model.addEventListener("click", () => openSettings());
-els.provider.addEventListener("change", () => loadModelOptions());
+els.provider.addEventListener("change", () => loadModelOptions("", { autoFill: true }));
 els.form.addEventListener("submit", saveSettings);
 els.cancel.addEventListener("click", () => els.dialog.close());
 document.addEventListener("keydown", (event) => {

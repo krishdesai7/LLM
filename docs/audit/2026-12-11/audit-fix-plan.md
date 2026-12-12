@@ -84,11 +84,11 @@ Establish a green check baseline before touching application behavior.
 
 ## Phase 5: Chat GUI Backend & Frontend (`src/llm/gui/`)
 
-- [ ] **Backend concurrency, performance & persistence (**`app.py`**,** `meter.py`**,** `runs.py`**,** `store.py`**,** `launch.py`**)**
+- [x] **Backend concurrency, performance & persistence (**`app.py`**,** `meter.py`**,** `runs.py`**,** `store.py`**,** `launch.py`**)**
     - Move `BalanceMeter.switch()` off the `POST /reply` critical path and release `_lock` during network reads; write `meter.json` atomically; track `.spent` in memory / avoid re-parsing full `.jsonl` every 15s on `/cost`.
     - Add per-chat lock in `ChatStore._append` and lock `ChatStore._seen`; lock `Hub` across `put_settings`/`reconfigure`/`reply`; lock `RunManager.adopt` and evict finished `ChatRun`s, stale `_beats`, and inactive `Hub._sessions`.
     - Reject non-finite `temperature` (`allow_nan=False` in `_line()`); tolerate leading blank line / damaged initial `settings` line on load; preserve partial assistant `content`/`reasoning` when dropping incomplete tool calls on crash; handle rare `create()` ID collision; avoid double `Registry.load()` in `launch.py`; decide whether to persist `notice`/`usage`/`error` events to `.jsonl`.
-- [ ] **Frontend correctness & accessibility (**`index.html`**,** `app.js`**,** `style.css`**)**
+- [x] **Frontend correctness & accessibility (**`index.html`**,** `app.js`**,** `style.css`**)**
     - Fix Settings dialog alias/bare-model prefix mangling; change `#set-temperature` to `step="any"`; allow custom typed model/alias entry (plus filtering) even when `/models` returns a list.
     - Track live tool calls by call index/ID or queue in `Turn` so parallel sub-agent `tool_call` / `tool_result` events pair properly; update live `.answer` on `recovered`/`corrected` notices; fix `closeThinking()` `"Thinking · "` on 0s and `/attach` timing; cancel pending rAF in `closeAnswer()`.
     - Add stale-response token to `openChat(id)` and persist the user message before launching the worker thread; flush remaining buffer in `readEvents()`; fix negative `money()` formatting (`-$1.50`).

@@ -593,3 +593,54 @@ def test_attaching_hands_the_reply_to_the_new_page(
     script.open((0, 1))
     first.join()
     attached.join()
+
+
+def test_reply_starts_streaming_without_waiting_on_slow_balance_switch(
+    app: Litestar, client: TestClient[Litestar], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_read(_provider: Any) -> balance.Balance:
+        entered.set()
+        release.wait(timeout=5)
+        return balance.Balance(10.0, "USD")
+
+    monkeypatch.setattr(balance, "supports", lambda _provider: True)
+    monkeypatch.setattr(balance, "read", slow_read)
+    chat_id = _new_chat(client)
+    thread = _reply(app, chat_id)
+    assert entered.wait(timeout=2)
+    # Reply run already started and processed stream even before balance read finishes.
+    run = app.state.hub.runs.get(chat_id)
+    assert run is not None
+    deadline = time.monotonic() + 2
+    while not any(e["type"] == "text" for e in run.events):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    release.set()
+    assert thread.join().status_code == 200
+
+
+def test_non_finite_temperature_is_rejected_by_settings(
+    client: TestClient[Litestar],
+) -> None:
+    chat_id = _new_chat(client)
+    resp = client.put(
+        f"/api/chats/{chat_id}/settings",
+        content=b'{"model":"fake/fake-1","temperature":1e309}',
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 400
+
+
+def test_hub_evicts_idle_sessions(fake_registry: Registry, store: ChatStore) -> None:
+    from llm.gui.app import Hub
+    from llm.gui.store import Settings
+
+    hub = Hub(fake_registry, store, RunManager(), reap_interval=5.0)
+    ids = [store.create(Settings("fake/fake-1")) for _ in range(2)]
+    for cid in ids:
+        hub.session(cid)
+    hub.evict_idle(max_sessions=1)
+    assert len(hub._sessions) == 1
