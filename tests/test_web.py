@@ -177,6 +177,81 @@ def test_oversized_responses_are_refused(monkeypatch: pytest.MonkeyPatch) -> Non
         web.fetch("https://example.com/")
 
 
+def test_chunked_oversized_stream_stops_reading_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks_read = 0
+
+    class HugeStream(httpx.SyncByteStream):
+        def __iter__(self) -> Any:
+            nonlocal chunks_read
+            for _ in range(10):
+                chunks_read += 1
+                yield b"x" * 500_000
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, stream=HugeStream(), headers={"content-type": "text/plain"}
+        )
+
+    _serve(monkeypatch, handler)
+    with pytest.raises(web.WebError, match="exceeded"):
+        web.fetch("https://example.com/")
+    assert chunks_read == 5  # 5 * 500_000 = 2.5 MB > 2 MB MAX_BYTES; stopped early
+
+
+def test_get_guarded_pins_dns_and_disables_proxy_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    dns_calls: list[str] = []
+    seen_requests: list[httpx.Request] = []
+    seen_client_kwargs: list[dict[str, Any]] = []
+
+    def fake_getaddrinfo(
+        host: str, port: int, *_args: Any, **_kwargs: Any
+    ) -> list[tuple[Any, ...]]:
+        dns_calls.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    real_client: type[httpx.Client] = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        return httpx.Response(200, text="ok", headers={"content-type": "text/plain"})
+
+    def client(**kwargs: Any) -> Client:
+        seen_client_kwargs.append(kwargs)
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(web.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(web.httpx, "Client", client)
+    assert web.fetch("https://example.com/page") == "ok"
+    assert dns_calls == ["example.com"]
+    assert seen_client_kwargs[0]["trust_env"] is False
+    assert seen_requests[0].url.host == "93.184.216.34"
+    assert seen_requests[0].headers["host"] == "example.com"
+    assert seen_requests[0].extensions["sni_hostname"] == "example.com"
+
+
+@pytest.mark.parametrize("url", ["http://example.com:8080/", "https://example.com:22/"])
+def test_non_standard_ports_are_refused(url: str) -> None:
+    with pytest.raises(web.WebError, match="ports 80 and 443"):
+        web.fetch(url)
+
+
+def test_redirect_without_location_raises_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda _r: httpx.Response(302))
+    with pytest.raises(web.FetchError) as caught:
+        web.fetch("https://example.com/")
+    assert caught.value.kind == "rejected"
+    assert "missing redirect location" in str(caught.value)
+
+
 # -- failures the model can act on -------------------------------------------
 
 CLOUDFLARE_CHALLENGE = """

@@ -55,6 +55,16 @@ def test_a_bad_suite_says_what_is_wrong(tmp_path: Path) -> None:
         evals.load_suite(path)
 
 
+@pytest.mark.parametrize("bad_id", ["../escape", "sub/task", "..", "."])
+def test_unsafe_task_ids_are_rejected(tmp_path: Path, bad_id: str) -> None:
+    path = tmp_path / "bad.toml"
+    path.write_text(f'[[task]]\nid = "{bad_id}"\nprompt = "p"\n', encoding="utf-8")
+    with pytest.raises(evals.SuiteError, match="invalid task id"):
+        evals.load_suite(path)
+    with pytest.raises(evals.SuiteError, match="invalid task id"):
+        evals.run_task(Task(id=bad_id, prompt="p"), REF, _scripted(), cassettes=tmp_path)
+
+
 # -- scoring --------------------------------------------------------------------
 
 TASK = Task(

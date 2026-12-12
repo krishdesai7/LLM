@@ -24,18 +24,18 @@ Establish a green check baseline before touching application behavior.
 
 ## Phase 2: Security & Isolation Hardening
 
-- [ ] **Enforce** `MAX_BYTES` **incrementally via streaming in** `web.get_guarded`
+- [x] **Enforce** `MAX_BYTES` **incrementally via streaming in** `web.get_guarded`
     - Switch `client.get(current)` to `client.stream("GET", current)` in [web.py](file:///Users/krish/Developer/LLM/src/llm/web.py#L566-L613), checking `Content-Length` before body read and aborting once streamed bytes exceed `MAX_BYTES`.
     - Fix 3xx redirects without a `Location` header falling through to `"too many redirects"`.
-- [ ] **Prevent DNS rebinding TOCTOU and proxy bypass in** `web.get_guarded`
+- [x] **Prevent DNS rebinding TOCTOU and proxy bypass in** `web.get_guarded`
     - Set `trust_env=False` on `fetch_url`'s `httpx.Client` so `HTTP_PROXY`/`HTTPS_PROXY` cannot bypass IP guards.
     - Pin the validated resolved IP (or verify resolved peer socket IP / custom transport hook) and restrict ports to `{80, 443}` (or document allowed ports).
-- [ ] **Harden GUI cookie isolation & header parsing**
-    - Port-scope cookie name (e.g. `f"llm_gui_{port}"`) in [security.py](file:///Users/krish/Developer/LLM/src/llm/gui/security.py#L31) so multiple instances on `127.0.0.1` don't clobber each other.
+- [x] **Harden GUI cookie isolation & header parsing**
+    - Port-scope cookie name (e.g. `f"llm_gui_{port}"`) and switch to `SameSite=Lax` in [security.py](file:///Users/krish/Developer/LLM/src/llm/gui/security.py#L31) so multiple instances on `127.0.0.1` don't clobber each other and Safari back/cross-site top-level navigations keep the login cookie.
     - Handle duplicate `Host` headers (reject) and duplicate `Cookie` headers (join with `"; "`) in [security.py](file:///Users/krish/Developer/LLM/src/llm/gui/security.py#L65-L68).
         > On cookies, I just want to flag that Chromium and Safari have different behaviours with respect to `SameSite=Strict`. If in the middle of a session on GUI I navigate to a different domain and back, Safari drops the login cookie, causing the GUI's address to load a "Forbidden" page. This is not an issue in Chrome, only in Safari. If this comes up, one option to address this would be to change the cookie to SameSite=Lax would stop the Forbidden page, which loosens the protection slightly, so there is a trade-off here, but a relatively minor one.
     - Clean up `ENV_KEYS` in a `finally:` block in [launch.py](file:///Users/krish/Developer/LLM/src/llm/gui/launch.py#L50-L63).
-- [ ] **Sanitize filesystem path segments in catalog & evals**
+- [x] **Sanitize filesystem path segments in catalog & evals**
     - Validate `provider_name` in [catalog.py](file:///Users/krish/Developer/LLM/src/llm/catalog.py#L93-L94) and `task.id` in [runner.py](file:///Users/krish/Developer/LLM/src/llm/evals/runner.py#L201) against `/` and `..` traversal.
 
 ---
@@ -123,3 +123,17 @@ Establish a green check baseline before touching application behavior.
     - Add fast JS logic unit tests (`node --test`), headless `playwright.webkit` E2E tests for routine runs, and opt-in `selenium` + `safaridriver` smoke tests under a `@pytest.mark.safari` marker for real macOS Safari coverage.
 - [ ] **Sync documentation**
     - Update [README.md](file:///Users/krish/Developer/LLM/README.md) (`.env` behavior, hardcoded Kimi/prefix rules, `ask --markdown` stderr behavior, `fallback_key`, `meter.json` & eval default paths, `/m`/`/quit`/`/?`), [repl.py](file:///Users/krish/Developer/LLM/src/llm/repl.py#L262-L274) `_HELP`, [docs/web-access.md](file:///Users/krish/Developer/LLM/docs/web-access.md#L85), and [2026-10-18-chat-gui-design.md](file:///Users/krish/Developer/LLM/docs/superpowers/specs/2026-10-18-chat-gui-design.md).
+
+---
+
+## Phase 9: Cognitive Complexity Cleanup (`complexipy`)
+
+Split functions currently above `complexipy`'s default threshold (15) into well-named helpers (re-checking after earlier phases refactor several of them):
+
+- [ ] `ChatSession._turn` (19) and `ChatSession._run_tools` (16) in [chat.py](file:///Users/krish/Developer/LLM/src/llm/chat.py)
+- [ ] `cli.eval_` (36) in [cli.py](file:///Users/krish/Developer/LLM/src/llm/cli.py)
+- [ ] `evals.runner.report` (16) in [runner.py](file:///Users/krish/Developer/LLM/src/llm/evals/runner.py)
+- [ ] `gui.store._parse` (16) in [store.py](file:///Users/krish/Developer/LLM/src/llm/gui/store.py)
+- [ ] `Ledger.apply` (22) in [ledger.py](file:///Users/krish/Developer/LLM/src/llm/ledger.py)
+- [ ] `_RedlibParser.handle_starttag` (19) in [reddit.py](file:///Users/krish/Developer/LLM/src/llm/reddit.py)
+- [ ] `repair._trailing` (17) in [repair.py](file:///Users/krish/Developer/LLM/src/llm/repair.py)
