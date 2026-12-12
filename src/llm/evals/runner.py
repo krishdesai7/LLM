@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Any, Final
 
 from rich.table import Table
 
-from ..chat import TOOL_BUDGET, ChatSession
-from ..delegate import MAX_DELEGATES
+from .. import depth as depths
+from ..chat import ChatSession
 from ..ledger import Ledger
 from ..registry import LLMError
 from ..tools import web_toolbox
@@ -40,6 +40,7 @@ INTERVENTIONS: Final[tuple[str, ...]] = (
     "repaired",
     "refused",
     "stalled",
+    "searching",
 )
 
 
@@ -86,6 +87,11 @@ class Run:
 
     task: str
     model: str
+    #: The research depth the run used: quick, normal or research
+    depth: str = depths.DEFAULT
+    #: The tool-call limits the run had; an explicit budget overrides the depth's
+    soft_limit: int = 0
+    hard_limit: int = 0
     answer: str = ""
     score: Score = field(default_factory=Score)
     answered: bool = False
@@ -174,6 +180,7 @@ def run_task(
     *,
     cassettes: Path,
     mode: Mode = "auto",
+    depth: depths.DepthName = depths.DEFAULT,
     budget: int | None = None,
     delegates: bool = True,
 ) -> Run:
@@ -182,13 +189,13 @@ def run_task(
     Never raises for the model's sake: an API error ends the run, and is
     recorded on it.
     """
-    session = ChatSession(
-        ref=ref,
-        client=client,
-        tools=web_toolbox(),
-        tool_budget=budget or TOOL_BUDGET,
-        max_delegates=MAX_DELEGATES if delegates else 0,
-    )
+    session = ChatSession(ref=ref, client=client, tools=web_toolbox())
+    depths.apply(session, depth)
+    if budget:  # an explicit budget sets the hard limit, with half as the soft one
+        session.tool_budget = budget
+        session.soft_budget = max(1, budget // 2)
+    if not delegates:
+        session.max_delegates = 0
     started = time.monotonic()
     error = ""
     with Cassette(cassettes / f"{task.id}.json", mode=mode):
@@ -214,6 +221,9 @@ def run_task(
     return Run(
         task=task.id,
         model=ref.spec,
+        depth=depth,
+        soft_limit=session.soft_budget,
+        hard_limit=session.tool_budget,
         answer=answer,
         score=score(task, answer),
         answered=answered,

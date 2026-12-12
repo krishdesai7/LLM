@@ -15,7 +15,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.styles import Style
 from rich.markdown import Markdown
 
-from . import tools, ui
+from . import depth, tools, ui
 from .registry import LLMError
 
 if TYPE_CHECKING:
@@ -221,6 +221,25 @@ def _cmd_web(loop: _Loop, _arg: str) -> None:
     ui.console.print(f"[meta]web access on — {ui.search_status()}[/meta]")
 
 
+def _cmd_depth(loop: _Loop, arg: str) -> None:
+    """Show or set the research depth: how much tool use a turn may take."""
+    if arg.strip():
+        try:
+            depth.apply(loop.session, depth.parse(arg))
+        except ValueError as exc:
+            ui.console.print(f"[warn]{exc}[/warn]")
+            return
+    note = "" if loop.session.tools else " (applies when web is on)"
+    ui.console.print(f"[meta]{_describe_depth(loop.session.depth)}{note}[/meta]")
+
+
+def _describe_depth(name: depth.DepthName | None) -> str:
+    level = depth.DEPTHS[name or depth.DEFAULT]
+    return (
+        f"{level.name} depth — aims for {level.soft} tool calls, at most {level.hard}"
+    )
+
+
 _COMMANDS: dict[str, Callable[[_Loop, str], None]] = {
     "help": _cmd_help,
     "?": _cmd_help,
@@ -237,6 +256,7 @@ _COMMANDS: dict[str, Callable[[_Loop, str], None]] = {
     "temp": _cmd_temp,
     "providers": _cmd_providers,
     "web": _cmd_web,
+    "depth": _cmd_depth,
 }
 
 _HELP = """[bold]commands[/bold]
@@ -246,6 +266,7 @@ _HELP = """[bold]commands[/bold]
   [prompt]/history[/prompt]         replay the conversation
   [prompt]/save[/prompt] [meta][path][/meta]    write the transcript as markdown
   [prompt]/web[/prompt]             toggle web search + page fetching
+  [prompt]/depth[/prompt] [meta][level][/meta]  quick, normal or research depth
   [prompt]/markdown[/prompt]        toggle rendered markdown vs. live streaming
   [prompt]/temp[/prompt] [meta]0.7[/meta]       set sampling temperature
   [prompt]/providers[/prompt]       which providers have keys

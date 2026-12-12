@@ -7,7 +7,8 @@ from typing import Any
 
 from conftest import calls_of, text_chunk, tool_call_chunks
 
-from llm.chat import REMIND_EVERY, TOOL_BUDGET
+from llm import chat, depth
+from llm.chat import REMIND_EVERY
 from llm.tools import Tool, ToolBox
 
 
@@ -31,6 +32,10 @@ def _echo_box(calls: list[dict[str, Any]] | None = None) -> ToolBox:
             )
         ]
     )
+
+
+#: The count every tool round now ends with, after one call at the default depth.
+_FIRST_COUNT = "[1 call made · aim to answer by 15]"
 
 
 def _search_then_answer() -> list[list[Any]]:
@@ -78,7 +83,7 @@ def test_history_carries_the_call_and_its_result(make_session: Any) -> None:
     assert assistant.tool_calls[0].name == "web_search"
     tool_message = session.messages[2]
     assert tool_message.tool_call_id == assistant.tool_calls[0].id
-    assert tool_message.content == "echo: python 3.14"
+    assert tool_message.content == f"echo: python 3.14\n\n{_FIRST_COUNT}"
 
 
 def test_the_tool_result_is_sent_back_to_the_model(make_session: Any) -> None:
@@ -88,7 +93,7 @@ def test_the_tool_result_is_sent_back_to_the_model(make_session: Any) -> None:
     assert second_request[-1] == {
         "role": "tool",
         "tool_call_id": "call_1",
-        "content": "echo: python 3.14",
+        "content": f"echo: python 3.14\n\n{_FIRST_COUNT}",
     }
     assert second_request[-2]["tool_calls"][0]["function"]["name"] == "web_search"
 
@@ -108,7 +113,7 @@ def _searches(count: int) -> list[list[Any]]:
 
 
 def test_the_default_budget_leaves_room_for_research() -> None:
-    assert TOOL_BUDGET >= 30
+    assert depth.DEPTHS["normal"].hard >= 30
 
 
 def test_a_spent_budget_asks_for_a_final_answer(make_session: Any) -> None:
@@ -131,12 +136,62 @@ def test_the_last_tool_result_says_the_budget_is_spent(make_session: Any) -> Non
     assert "no more tools" in last_tool.content
 
 
-def test_results_warn_as_the_budget_runs_low(make_session: Any) -> None:
-    rounds = [*_searches(1), [text_chunk("done")]]
-    session = make_session(rounds=rounds, tools=_echo_box(), tool_budget=4)
-    list(session.stream("hi"))
-    tool = next(m for m in session.messages if m.role == "tool")
-    assert "3 of 4 tool calls left" in tool.content
+def _tool_results(session: Any) -> list[str]:
+    return [m.content for m in session.messages if m.role == "tool"]
+
+
+def _parallel(count: int) -> list[Any]:
+    """One round asking for ``count`` searches at once."""
+    chunks: list[Any] = []
+    for index in range(count):
+        call = tool_call_chunks(
+            "web_search", json.dumps({"query": f"p{index}"}), call_id=f"c{index}"
+        )
+        for chunk in call:
+            for fragment in chunk.choices[0].delta.tool_calls or []:
+                fragment.index = index
+        chunks += call
+    return chunks
+
+
+def test_every_round_shows_the_count(make_session: Any) -> None:
+    rounds = [*_searches(2), [text_chunk("done")]]
+    session = make_session(
+        rounds=rounds, tools=_echo_box(), soft_budget=5, tool_budget=10
+    )
+    list(session.stream("go"))
+    results = _tool_results(session)
+    assert "[1 call made · aim to answer by 5]" in results[0]
+    assert "[2 calls made · aim to answer by 5]" in results[1]
+
+
+def test_crossing_the_soft_limit_nudges_once(make_session: Any) -> None:
+    rounds = [*_searches(4), [text_chunk("done")]]
+    session = make_session(
+        rounds=rounds, tools=_echo_box(), soft_budget=2, tool_budget=10
+    )
+    list(session.stream("go"))
+    results = _tool_results(session)
+    assert sum(chat.SOFT_NUDGE in r for r in results) == 1
+    assert chat.SOFT_NUDGE in results[1]
+    assert "past the soft limit of 2; tools stop at 10" in results[2]
+
+
+def test_one_round_can_cross_both_limits(make_session: Any) -> None:
+    received: list[dict[str, Any]] = []
+    rounds = [_parallel(5), [text_chunk("done")]]
+    session = make_session(
+        rounds=rounds, tools=_echo_box(received), soft_budget=2, tool_budget=3
+    )
+    list(session.stream("go"))
+    results = _tool_results(session)
+    assert len(received) == 3
+    assert len(results) == 5
+    # Past the hard limit the final note says it all; a nudge to "get just
+    # that first" would contradict it.
+    assert not any(chat.SOFT_NUDGE in r for r in results)
+    assert "no more tools can run" in results[-1]
+    assert "made ·" not in results[-1]
 
 
 def test_calls_past_the_budget_are_answered_but_not_run(make_session: Any) -> None:
@@ -268,3 +323,13 @@ def test_a_turn_ends_with_a_count_of_what_the_harness_fixed(make_session: Any) -
 def test_a_clean_turn_has_no_count(make_session: Any) -> None:
     session = make_session(rounds=_search_then_answer(), tools=_echo_box())
     assert not [d for d in session.stream("hi") if d.kind == "notice"]
+
+
+def test_eight_parallel_searches_get_one_note_on_the_last(make_session: Any) -> None:
+    rounds = [_parallel(8), [text_chunk("done")]]
+    session = make_session(rounds=rounds, tools=_echo_box(), tool_budget=30)
+    notices = [d.text for d in session.stream("go") if d.kind == "notice"]
+    results = _tool_results(session)
+    marked = [i for i, r in enumerate(results) if "without reading a page" in r]
+    assert marked == [7]
+    assert any("1 searching-without-reading note" in n for n in notices)

@@ -366,3 +366,74 @@ def test_a_child_box_shares_blocked_sites() -> None:
     box.call("fetch_url", '{"url": "https://a.com/2"}')
     box.child().call("fetch_url", '{"url": "https://a.com/3"}')
     assert len(runs) == 2
+
+
+# -- searching without reading ----------------------------------------------
+
+
+def _reading_box() -> ToolBox:
+    """Stub search, fetch and record tools, each answering at once."""
+
+    def tool(name: str, field: str) -> Tool:
+        params = {
+            "type": "object",
+            "properties": {field: {"type": "string"}},
+            "required": [field],
+        }
+        return Tool(name, name, params, lambda **kw: f"{name}: {kw[field]}")
+
+    return ToolBox(
+        [tool("web_search", "query"), tool("fetch_url", "url"), tool("record", "item")]
+    )
+
+
+def _search(box: ToolBox, query: str) -> str:
+    return box.call("web_search", json.dumps({"query": query}))
+
+
+def test_eight_searches_without_a_read_get_a_note() -> None:
+    box = _reading_box()
+    outputs = [_search(box, f"q{i}") for i in range(8)]
+    assert "without reading a page" not in outputs[6]
+    assert "8 searches without reading a page" in outputs[7]
+    assert box.events["searching"] == 1
+
+
+def test_a_read_resets_the_streak() -> None:
+    box = _reading_box()
+    for i in range(7):
+        _search(box, f"q{i}")
+    box.call("fetch_url", json.dumps({"url": "https://a.example"}))
+    outputs = [_search(box, f"r{i}") for i in range(7)]
+    assert not any("without reading" in output for output in outputs)
+
+
+def test_a_note_resets_the_streak_too() -> None:
+    box = _reading_box()
+    for i in range(7):
+        _search(box, f"q{i}")
+    box.call("record", json.dumps({"item": "Via Carota"}))
+    assert "without reading" not in _search(box, "after")
+
+
+def test_a_repeat_answered_from_memory_is_neutral() -> None:
+    box = _reading_box()
+    for i in range(7):
+        _search(box, f"q{i}")
+    assert "without reading" not in _search(box, "q0")  # same args: from memory
+    assert "without reading" in _search(box, "new")
+
+
+def test_a_child_box_counts_on_its_own() -> None:
+    box = _reading_box()
+    for i in range(7):
+        _search(box, f"q{i}")
+    assert "without reading" not in _search(box.child(), "c")
+
+
+def test_a_new_turn_starts_the_count_again() -> None:
+    box = _reading_box()
+    for i in range(7):
+        _search(box, f"q{i}")
+    box.start_turn()
+    assert "without reading" not in _search(box, "next turn")

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, NoReturn
 import typer
 from openai import OpenAIError
 
-from . import catalog, reddit, repl, tools, ui
+from . import catalog, depth, reddit, repl, tools, ui
 from . import web as webmod
 from .chat import ChatSession
 from .registry import LLMError, Registry, config_path
@@ -53,6 +53,14 @@ WebOpt = Annotated[
     ),
 ]
 
+DepthOpt = Annotated[
+    str,
+    typer.Option(
+        "--depth",
+        help="Research depth with --web: quick, normal or research.",
+    ),
+]
+
 
 @app.callback()
 def main_callback(ctx: typer.Context) -> None:
@@ -67,6 +75,7 @@ def chat(
     temperature: TempOpt = None,
     markdown: MarkdownOpt = False,
     web: WebOpt = False,
+    depth_name: DepthOpt = depth.DEFAULT,
     no_reasoning: Annotated[
         bool, typer.Option("--no-reasoning", help="Hide streamed reasoning traces.")
     ] = False,
@@ -81,6 +90,7 @@ def chat(
         params=_params(temperature),
         tools=tools.web_toolbox() if web else None,
     )
+    _set_depth(session, depth_name)
     repl.run(registry, session, markdown=markdown, show_reasoning=not no_reasoning)
 
 
@@ -92,6 +102,7 @@ def ask(
     temperature: TempOpt = None,
     markdown: MarkdownOpt = False,
     web: WebOpt = False,
+    depth_name: DepthOpt = depth.DEFAULT,
 ) -> None:
     """One-shot prompt. Reads stdin when piped, so `cat x | llm ask` works."""
     text = " ".join(prompt or []).strip()
@@ -109,6 +120,7 @@ def ask(
         params=_params(temperature),
         tools=tools.web_toolbox() if web else None,
     )
+    _set_depth(session, depth_name)
     try:
         if markdown:
             from rich.markdown import Markdown
@@ -118,6 +130,17 @@ def ask(
             _echo_stream(session, full)
     except (OpenAIError, LLMError) as exc:
         _die(exc)
+
+
+def _parse_depth(name: str) -> depth.DepthName:
+    try:
+        return depth.parse(name)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--depth") from exc
+
+
+def _set_depth(session: ChatSession, name: str) -> None:
+    depth.apply(session, _parse_depth(name))
 
 
 def _echo_stream(session: ChatSession, prompt: str) -> None:
@@ -295,6 +318,13 @@ def eval_(
     budget: Annotated[
         int | None, typer.Option("--budget", help="Tool calls per task.")
     ] = None,
+    depth_name: Annotated[
+        str,
+        typer.Option(
+            "--depth",
+            help="Research depth: quick, normal or research. Default normal.",
+        ),
+    ] = depth.DEFAULT,
 ) -> None:
     """Run research tasks on each model and compare how they went.
 
@@ -308,6 +338,7 @@ def eval_(
 
     if offline and record:
         raise typer.BadParameter("--offline and --record don't mix")
+    level = _parse_depth(depth_name)
     mode: evals.Mode = "offline" if offline else "record" if record else "auto"
     path = Path(suite).expanduser() if suite else evals.SUITE
     try:
@@ -344,6 +375,7 @@ def eval_(
                     client,
                     cassettes=evals.cassette_dir(path),
                     mode="record" if fresh else ("offline" if offline else "auto"),
+                    depth=level,
                     budget=budget,
                     delegates=not no_delegate,
                 )

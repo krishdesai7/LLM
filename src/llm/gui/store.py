@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ..chat import Message, ToolCall
+from ..depth import DEFAULT, DepthName, parse
 
 __all__ = [
     "ChatNotFoundError",
@@ -48,6 +49,7 @@ class Settings:
     system: str | None = None
     temperature: float | None = None
     web: bool = False
+    depth: DepthName = DEFAULT
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +195,7 @@ def _settings_to_dict(settings: Settings) -> dict[str, Any]:
         "system": settings.system,
         "temperature": settings.temperature,
         "web": settings.web,
+        "depth": settings.depth,
     }
 
 
@@ -272,7 +275,16 @@ def _settings_from_dict(record: dict[str, Any]) -> Settings:
         system=None if system is None else _text(system),
         temperature=None if temperature is None else _number(temperature, 0.0),
         web=bool(record.get("web")),
+        depth=_depth(record.get("depth")),
     )
+
+
+def _depth(value: object) -> DepthName:
+    """A stored depth. Missing or unknown, as in older files, means the default."""
+    try:
+        return parse(value) if isinstance(value, str) else DEFAULT
+    except ValueError:
+        return DEFAULT
 
 
 def _parse(path: Path) -> StoredChat | None:

@@ -300,3 +300,69 @@ def test_a_fresh_recording_replaces_the_old_one(tmp_path: Path) -> None:
     with Cassette(path, mode="record"):
         pass
     assert json.loads(path.read_text(encoding="utf-8"))["read"] == {}
+
+
+def _system_prompt(client: Any) -> str:
+    return client.completions.calls[0]["messages"][0]["content"]
+
+
+@pytest.mark.usefixtures("live")
+def test_a_run_uses_the_depth_it_is_given(tmp_path: Path) -> None:
+    client = _scripted([text_chunk("418")])
+    run = evals.run_task(
+        TASK, REF, client, cassettes=tmp_path, mode="record", depth="quick"
+    )
+    assert run.depth == "quick"
+    assert "within 6 tool calls (at most 12" in _system_prompt(client)
+    assert run.as_dict()["depth"] == "quick"
+
+
+@pytest.mark.usefixtures("live")
+def test_runs_default_to_normal(tmp_path: Path) -> None:
+    client = _scripted([text_chunk("418")])
+    run = evals.run_task(TASK, REF, client, cassettes=tmp_path, mode="record")
+    assert run.depth == "normal"
+    assert "within 15 tool calls (at most 30" in _system_prompt(client)
+
+
+@pytest.mark.parametrize(("budget", "soft"), [(9, 4), (1, 1)])
+@pytest.mark.usefixtures("live")
+def test_an_explicit_budget_sets_the_hard_limit_and_half_as_soft(
+    tmp_path: Path, budget: int, soft: int
+) -> None:
+    client = _scripted([text_chunk("418")])
+    evals.run_task(TASK, REF, client, cassettes=tmp_path, mode="record", budget=budget)
+    assert f"within {soft} tool calls (at most {budget}" in _system_prompt(client)
+
+
+@pytest.mark.usefixtures("live")
+def test_a_run_records_the_limits_it_actually_had(tmp_path: Path) -> None:
+    client = _scripted([text_chunk("418")])
+    run = evals.run_task(
+        TASK, REF, client, cassettes=tmp_path, mode="record", budget=20
+    )
+    assert (run.depth, run.soft_limit, run.hard_limit) == ("normal", 10, 20)
+    assert run.as_dict()["hard_limit"] == 20
+
+
+def test_the_command_passes_the_depth_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    depths: list[str] = []
+
+    def fake_run(task: Task, ref: Any, _client: Any, **kwargs: Any) -> evals.Run:
+        depths.append(kwargs["depth"])
+        return evals.Run(task=task.id, model=ref.spec, depth=kwargs["depth"])
+
+    monkeypatch.setattr(evals, "run_task", fake_run)
+    monkeypatch.setattr(
+        "llm.registry.Registry.open", lambda _self, spec, **_kw: (_ref(spec), None)
+    )
+    result = CliRunner().invoke(
+        app, ["eval", "-m", "fake/a", "--task", "teapot", "--depth", "research"]
+    )
+    assert result.exit_code == 0, result.output
+    assert depths == ["research"]
+    saved = next((tmp_path / "llm" / "evals" / "runs").glob("*.json"))
+    assert json.loads(saved.read_text())["runs"][0]["depth"] == "research"

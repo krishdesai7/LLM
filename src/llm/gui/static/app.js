@@ -23,6 +23,7 @@ const els = {
   model: $("model-label"),
   cost: $("cost"),
   web: $("web-toggle"),
+  depth: $("depth-toggle"),
   thinking: $("thinking-toggle"),
   settingsOpen: $("settings-open"),
   theme: $("theme-toggle"),
@@ -51,7 +52,7 @@ const state = {
   reddit: null, // /api/reddit: {state, base, message}
   chats: [], // sidebar summaries
   chat: null, // the open chat: {id, settings, running}; null for an unsaved new chat
-  draft: { model: "", system: null, temperature: null, web: false }, // settings for a new chat
+  draft: { model: "", system: null, temperature: null, web: false, depth: "normal" }, // settings for a new chat
   turn: null, // Turn receiving live events for the open chat
   abort: null, // AbortController of the stream shown in this page
   sending: false, // a prompt is being sent but its stream hasn't started
@@ -599,6 +600,14 @@ function updateHeader() {
   els.web.textContent = "Web";
   els.web.setAttribute("aria-pressed", String(Boolean(settings.web)));
   els.web.title = [`Web search ${settings.web ? "on" : "off"}`, state.info?.backend, state.reddit?.message].filter(Boolean).join("\n");
+  // Depth only matters while the model has tools.
+  const depth = state.info?.depths?.find((d) => d.name === settings.depth) ?? state.info?.depths?.[1];
+  els.depth.hidden = !settings.web || !depth;
+  if (depth) {
+    const name = depth.name[0].toUpperCase() + depth.name.slice(1);
+    els.depth.textContent = `Depth: ${name}`;
+    els.depth.title = `${name}: aims for ${depth.soft} tool calls, at most ${depth.hard}. Click to change.`;
+  }
   const eyebrow = els.column.querySelector(".empty .eyebrow");
   if (eyebrow) eyebrow.textContent = settings.model || "No model chosen";
   renderRedlibNotice();
@@ -670,6 +679,18 @@ function money(amount, currency) {
   return symbol + amount.toFixed(amount < 1 ? 4 : 2);
 }
 
+// Quick → Normal → Research → Quick, in the server's order.
+async function cycleDepth() {
+  const names = (state.info?.depths ?? []).map((d) => d.name);
+  if (!names.length) return;
+  const next = names[(names.indexOf(currentSettings().depth ?? "normal") + 1) % names.length];
+  try {
+    await changeSettings({ ...currentSettings(), depth: next });
+  } catch (error) {
+    flash(error.message);
+  }
+}
+
 async function toggleWeb() {
   try {
     await changeSettings({ ...currentSettings(), web: !currentSettings().web });
@@ -724,7 +745,7 @@ async function saveSettings(event) {
   const typed = els.modelInput.value.trim();
   const model = typed.includes("/") || !els.provider.value ? typed : `${els.provider.value}/${typed}`;
   const temperature = els.temperature.value === "" ? null : Number(els.temperature.value);
-  const next = { model, system: els.system.value.trim() || null, temperature, web: currentSettings().web };
+  const next = { model, system: els.system.value.trim() || null, temperature, web: currentSettings().web, depth: currentSettings().depth };
   if (!model) {
     els.problem.hidden = false;
     els.problem.textContent = "Enter a model.";
@@ -778,6 +799,7 @@ els.composer.addEventListener("submit", (event) => { event.preventDefault(); sen
 els.stop.addEventListener("click", stop);
 els.newChat.addEventListener("click", newChat);
 els.web.addEventListener("click", toggleWeb);
+els.depth.addEventListener("click", cycleDepth);
 els.thinking.addEventListener("click", toggleAllThinking);
 els.settingsOpen.addEventListener("click", () => openSettings());
 els.theme.addEventListener("click", toggleTheme);

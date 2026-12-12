@@ -23,7 +23,7 @@ from litestar.params import FromPath, JSONBody
 from litestar.response import ServerSentEvent
 from litestar.static_files import create_static_files_router
 
-from .. import balance, catalog, reddit, ui
+from .. import balance, catalog, depth, reddit, ui
 from ..registry import LLMError, Provider, Registry, UnknownModelError
 from .meter import BalanceMeter
 from .runs import ChatRun, RunBusyError, RunManager
@@ -47,6 +47,7 @@ class SettingsBody:
     system: str | None = None
     temperature: float | None = None
     web: bool = False
+    depth: str = depth.DEFAULT
 
 
 @dataclass
@@ -163,6 +164,10 @@ def app_state(state: State) -> dict[str, Any]:
             for p in hub.registry.sorted_providers()
         ],
         "default_model": hub.registry.default_model,
+        "depths": [
+            {"name": d.name, "soft": d.soft, "hard": d.hard}
+            for d in depth.DEPTHS.values()
+        ],
     }
 
 
@@ -364,7 +369,11 @@ def _settings_of(data: SettingsBody, registry: Registry) -> Settings:
     model = data.model or registry.default_model
     if not model:
         raise ClientException(detail="no model given and no default_model is set")
-    return Settings(model, data.system, data.temperature, data.web)
+    try:
+        level = depth.parse(data.depth)
+    except ValueError as exc:
+        raise ClientException(detail=str(exc)) from exc
+    return Settings(model, data.system, data.temperature, data.web, level)
 
 
 async def _sse(run: ChatRun, after: int) -> AsyncGenerator[str]:

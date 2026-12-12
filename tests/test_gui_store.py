@@ -340,3 +340,22 @@ def test_spent_lines_add_up_and_damaged_ones_are_skipped(
     loaded = store.load(chat_id)
     assert loaded.spent == pytest.approx(0.375)
     assert loaded.messages == [Message("user", "hi")]
+
+
+def test_depth_round_trips(store: ChatStore) -> None:
+    chat_id = store.create(Settings("fake/fake-1", depth="quick"))
+    assert store.load(chat_id).settings.depth == "quick"
+    store.set_settings(chat_id, Settings("fake/fake-1", depth="research"))
+    assert store.load(chat_id).settings.depth == "research"
+
+
+@pytest.mark.parametrize("line", ['"web": true', '"web": true, "depth": "deep"'])
+def test_old_or_unknown_depths_load_as_normal(
+    store: ChatStore, tmp_path: Path, line: str
+) -> None:
+    chat_id = store.create(SETTINGS)
+    path = tmp_path / "chats" / f"{chat_id}.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(f'{{"type": "settings", "model": "fake/fake-1", {line}}}\n')
+    settings = store.load(chat_id).settings
+    assert (settings.web, settings.depth) == (True, "normal")

@@ -48,6 +48,12 @@ HOST_BLOCK_LIMIT: Final[int] = 2
 MAX_TRIES: Final[int] = 2
 #: Failed calls in a row before the model is told to change approach.
 STALL_AFTER: Final[int] = 3
+#: Searches in a row, with no page read or note taken, that earn a nudge to
+#: read what was found or answer. Searching over and over without opening
+#: anything is how a turn spirals while every call "succeeds".
+SEARCH_STREAK: Final[int] = 8
+#: Successful calls that use what was found, and so end a run of searches.
+_READS: Final[frozenset[str]] = frozenset({"fetch_url", "find_in_page", "record"})
 
 
 class ToolInputError(Exception):
@@ -158,6 +164,8 @@ class ToolBox:
         self._tools = {tool.name: tool for tool in tools}
         self._memory = memory or _Memory()
         self._failures: list[str] = []
+        #: searches since this box last read a page or took a note
+        self._searches = 0
         #: what the box did to keep the model on track, this turn
         self.events: Counter[str] = Counter()
 
@@ -192,6 +200,7 @@ class ToolBox:
     def start_turn(self) -> None:
         """Begin counting afresh. What was tried stays remembered."""
         self._failures.clear()
+        self._searches = 0
         self.events.clear()
 
     def call(self, name: str, arguments: str) -> str:
@@ -200,7 +209,12 @@ class ToolBox:
         with memory.lock:
             memory.count += 1
             number = memory.count
+        refused = self.events["refused"]
         output = self._dispatch(name, arguments, number)
+        if (
+            self.events["refused"] == refused
+        ):  # an answer from memory counts for neither
+            output = self._count_search(name, output)
         if not output.startswith("Error:"):
             self._failures.clear()
             return output
@@ -217,6 +231,23 @@ class ToolBox:
             "that covers this, a listing or review page, a search from a "
             "different angle), or record this as a dead end and move on to "
             "what's left.]"
+        )
+
+    def _count_search(self, name: str, output: str) -> str:
+        """Track searches since the last read, nudging after a long run."""
+        known = repair.canonical_name(name, self._tools)
+        if known in _READS and not output.startswith("Error:"):
+            self._searches = 0
+        if known != "web_search":
+            return output
+        self._searches += 1
+        if self._searches % SEARCH_STREAK:
+            return output
+        self.events["searching"] += 1
+        return (
+            f"{output}\n\n[You have run {self._searches} searches without reading "
+            "a page. Read the most promising result you already have, or answer "
+            "from what you have found and say what you couldn't find.]"
         )
 
     def _dispatch(self, name: str, arguments: str, number: int) -> str:

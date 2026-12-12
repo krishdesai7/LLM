@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .. import tools
+from .. import depth, tools
 from ..chat import ChatSession
 
 if TYPE_CHECKING:
@@ -21,7 +21,7 @@ def build_session(registry: Registry, stored: StoredChat) -> ChatSession:
     """
     settings = stored.settings
     ref, client = registry.open(settings.model)
-    return ChatSession(
+    session = ChatSession(
         ref=ref,
         client=client,
         system=settings.system,
@@ -29,6 +29,8 @@ def build_session(registry: Registry, stored: StoredChat) -> ChatSession:
         params=_params(settings),
         tools=tools.web_toolbox() if settings.web else None,
     )
+    depth.apply(session, settings.depth)
+    return session
 
 
 def apply_settings(
@@ -43,6 +45,7 @@ def apply_settings(
         session.switch(ref, client)
     session.system = settings.system
     session.params = _params(settings)
+    depth.apply(session, settings.depth)
     # Keep a box that is already there: it holds the pages read and calls made.
     if not settings.web:
         session.tools = None

@@ -103,3 +103,22 @@ def test_changing_other_settings_keeps_the_toolbox(fake_registry: Registry) -> N
         session, fake_registry, Settings("fake/fake-1", web=True, temperature=0.3)
     )
     assert session.tools is box
+
+
+def test_build_applies_the_stored_depth(fake_registry: Registry) -> None:
+    session = build_session(
+        fake_registry, _stored(Settings("fake/fake-1", web=True, depth="quick"))
+    )
+    assert (session.depth, session.tool_budget) == ("quick", 12)
+
+
+def test_a_depth_set_with_web_off_holds_when_web_comes_on(
+    fake_registry: Registry,
+) -> None:
+    session = build_session(fake_registry, _stored(Settings("fake/fake-1")))
+    apply_settings(session, fake_registry, Settings("fake/fake-1", depth="research"))
+    apply_settings(
+        session, fake_registry, Settings("fake/fake-1", web=True, depth="research")
+    )
+    assert session.tools
+    assert (session.depth, session.tool_budget) == ("research", 100)

@@ -149,6 +149,7 @@ def test_create_list_get_delete_round_trip(client: TestClient[Litestar]) -> None
         "system": "be brief",
         "temperature": 0.5,
         "web": True,
+        "depth": "normal",
     }
     assert chat["messages"] == []
     assert chat["running"] is False
@@ -207,7 +208,13 @@ def test_bad_chat_ids_are_404(client: TestClient[Litestar], bad: str) -> None:
 
 def test_settings_can_be_changed_and_persist(client: TestClient[Litestar]) -> None:
     chat_id = _new_chat(client)
-    new = {"model": "fake/fake-2", "system": "terse", "temperature": 0.2, "web": True}
+    new = {
+        "model": "fake/fake-2",
+        "system": "terse",
+        "temperature": 0.2,
+        "web": True,
+        "depth": "research",
+    }
     assert client.put(f"/api/chats/{chat_id}/settings", json=new).status_code == 204
     assert client.get(f"/api/chats/{chat_id}").json()["settings"] == new
 
@@ -220,6 +227,15 @@ def test_a_bad_settings_change_is_400_and_changes_nothing(
     assert response.status_code == 400
     settings = client.get(f"/api/chats/{chat_id}").json()["settings"]
     assert (settings["model"], settings["system"]) == ("fake/fake-1", "keep")
+
+
+def test_an_unknown_depth_is_400(client: TestClient[Litestar]) -> None:
+    chat_id = _new_chat(client)
+    response = client.put(
+        f"/api/chats/{chat_id}/settings", json={"model": "fake/fake-1", "depth": "deep"}
+    )
+    assert response.status_code == 400
+    assert "quick, normal or research" in response.json()["detail"]
 
 
 # -- replies ------------------------------------------------------------------
@@ -403,6 +419,14 @@ def test_state_lists_providers_and_the_search_backend(
     assert {"name": "fake", "title": "fake", "ready": True} in state["providers"]
     assert isinstance(state["backend"], str)
     assert state["default_model"] is None
+
+
+def test_state_lists_the_depths_in_order(client: TestClient[Litestar]) -> None:
+    assert client.get("/api/state").json()["depths"] == [
+        {"name": "quick", "soft": 6, "hard": 12},
+        {"name": "normal", "soft": 15, "hard": 30},
+        {"name": "research", "soft": 50, "hard": 100},
+    ]
 
 
 def test_reddit_reports_whether_redlib_is_up(

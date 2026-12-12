@@ -15,6 +15,7 @@ from datetime import date
 from typing import TYPE_CHECKING, Literal, cast, override
 
 from . import delegate, ledger, repair
+from .depth import DEFAULT, DEPTHS, DepthName
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -35,13 +36,13 @@ __all__: list[str] = ["ChatSession", "Delta", "Message", "ToolCall", "Usage"]
 type Role = Literal["system", "user", "assistant", "tool"]
 type DeltaKind = Literal["text", "reasoning", "tool_call", "tool_result", "notice"]
 
-#: Tool calls one turn may make. Research fans out (a thread, then each place
-#: it names, then a fallback source for each), so this is generous; it is a
-#: ceiling so a confused model cannot loop away your tokens forever.
-TOOL_BUDGET: Final[int] = 60
-
-#: From this many calls left, tool results remind the model to wrap up.
-BUDGET_WARNING: Final[int] = 5
+#: Added once, on the round that reaches the soft limit.
+SOFT_NUDGE: Final[LiteralString] = (
+    "[You have reached this turn's soft limit on tool calls. You very likely "
+    "have enough to answer: answer now from what you have found. Only if "
+    "something essential to the question is still missing, get just that "
+    "first.]"
+)
 
 #: Every this many calls, a tool result restates the rules that matter most.
 #: Guidance at the top of a long context loses its pull as the context grows;
@@ -86,9 +87,9 @@ WEB_PREAMBLE: Final[LiteralString] = (
     "prefer reading an authoritative source (official docs, release notes, "
     "the project's own site) over searching again. A question with many parts "
     "(say, every option a thread recommends, each checked against its own "
-    "site and its reviews) needs many calls: you can make up to {budget} per "
-    "turn, several at once when they don't depend on each other. For that "
-    "kind of question:\n"
+    "site and its reviews) needs many calls: aim to finish within {soft} "
+    "tool calls (at most {hard} can run this turn), several at once when they "
+    "don't depend on each other. For that kind of question:\n"
     "- First work out what needs covering and record the items (record "
     "takes several at once), then go through them.\n"
     "- Make tool calls only through the tool-calling interface. A call "
@@ -232,9 +233,14 @@ class ChatSession:
     messages: list[Message] = field(default_factory=list)
     params: dict[str, Any] = field(default_factory=dict)
     tools: ToolBox | None = None
-    tool_budget: int = TOOL_BUDGET
+    #: The depth these limits came from; None for a sub-agent, which has its own
+    depth: DepthName | None = DEFAULT
+    #: Calls after which the model is told it very likely has enough
+    soft_budget: int = DEPTHS[DEFAULT].soft
+    #: Calls after which tools switch off and the model must answer
+    tool_budget: int = DEPTHS[DEFAULT].hard
     #: Sub-agents a turn may start with ``delegate``; 0 turns delegating off
-    max_delegates: int = delegate.MAX_DELEGATES
+    max_delegates: int = DEPTHS[DEFAULT].delegates
     #: Tool calls each sub-agent may make
     delegate_budget: int = delegate.DELEGATE_BUDGET
     #: Sub-agents started so far this turn
@@ -277,7 +283,11 @@ class ChatSession:
         """
         parts: list[str] = [PREAMBLE.format(today=_long_date(day=_today()))]
         if self.tools:
-            parts.append(WEB_PREAMBLE.format(budget=self.tool_budget))
+            parts.append(
+                WEB_PREAMBLE.format(soft=self.soft_budget, hard=self.tool_budget)
+            )
+            if self.depth is not None:
+                parts.append(DEPTHS[self.depth].guidance)
         if self.delegating:
             parts.append(delegate.GUIDANCE.format(max=self.max_delegates))
         if self.system:
@@ -520,13 +530,17 @@ class ChatSession:
         if handed:
             yield from delegate.run_all(self, handed, self._answer)
         left: int = max(0, budget - len(calls))
-        made: int = self.tool_budget - budget
-        ran: int = min(len(calls), budget)
+        before: int = self.tool_budget - budget
+        made: int = before + min(len(calls), budget)
         notes: list[str] = []
-        if left > 0 and (made + ran) // REMIND_EVERY > made // REMIND_EVERY:
+        if left > 0 and made // REMIND_EVERY > before // REMIND_EVERY:
             notes.append(REMINDER)
-        if left <= BUDGET_WARNING:
-            notes.append(self._budget_note(left))
+        if made >= self.tool_budget:  # the final note says it all
+            notes.append(self._budget_note())
+        else:
+            if before < self.soft_budget <= made:
+                notes.append(SOFT_NUDGE)
+            notes.append(self._count_note(made))
         if notes:
             self.messages[-1].content += "\n\n" + "\n\n".join(notes)
 
@@ -536,12 +550,17 @@ class ChatSession:
         self.last_events["failed"] += output.startswith("Error:")
         self.messages.append(Message(role="tool", content=output, tool_call_id=call.id))
 
-    def _budget_note(self, left: int) -> str:
-        if left > 0:
-            return (
-                f"[{left} of {self.tool_budget} tool calls left this turn. Spend "
-                "them on what matters most, then answer.]"
-            )
+    def _count_note(self, made: int) -> str:
+        """How many calls this turn has made, against its limits."""
+        count = f"{made} call{'' if made == 1 else 's'} made"
+        if made < self.soft_budget:
+            return f"[{count} · aim to answer by {self.soft_budget}]"
+        return (
+            f"[{count} · past the soft limit of {self.soft_budget}; "
+            f"tools stop at {self.tool_budget}]"
+        )
+
+    def _budget_note(self) -> str:
         return (
             f"[That was the last of this turn's {self.tool_budget} tool calls; no "
             "more tools can run. Write your answer now from what you have found, "
@@ -707,6 +726,7 @@ _EVENTS: Final[dict[str, tuple[str, str]]] = {
     "repaired": ("malformed call repaired", "malformed calls repaired"),
     "refused": ("repeated call not run", "repeated calls not run"),
     "stalled": ("no-progress warning", "no-progress warnings"),
+    "searching": ("searching-without-reading note", "searching-without-reading notes"),
     "delegated": ("sub-agent run", "sub-agent runs"),
 }
 

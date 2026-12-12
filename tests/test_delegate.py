@@ -17,10 +17,11 @@ from conftest import (
     tool_call_chunks,
 )
 
+from llm import delegate, depth
 from llm.chat import ChatSession
 from llm.delegate import SUBAGENT_PROMPT
 from llm.ledger import Ledger
-from llm.tools import Tool, ToolBox
+from llm.tools import Tool, ToolBox, web_toolbox
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -244,3 +245,16 @@ def test_stopping_the_turn_does_not_wait_for_sub_agents() -> None:
     stream.close()
     assert time.monotonic() - started < 1
     release.set()
+
+
+def test_a_research_sub_agent_has_its_own_limits_and_no_depth_line(
+    make_session: Any,
+) -> None:
+    parent = make_session(tools=web_toolbox())
+    depth.apply(parent, "research")
+    child = delegate.spawn(parent)
+    assert (child.depth, child.soft_budget, child.tool_budget) == (None, 12, 20)
+    prompt = child.system_prompt()
+    assert depth.DEPTHS["research"].guidance not in prompt
+    assert "12" in prompt
+    assert "20" in prompt

@@ -17,7 +17,15 @@ Pages are requested with a browser's headers (a current Chrome User-Agent, `Acce
 
 ## Turn budget
 
-A turn may make up to 60 tool calls (`TOOL_BUDGET` in `src/llm/chat.py`). That is enough to follow a thread out to each place it names. When 5 calls are left (`BUDGET_WARNING`), tool results start reminding the model to wrap up. Once the budget is spent, the model gets one more round with tools switched off, so the turn still ends in an answer.
+How much tool use a turn gets depends on its depth, which you pick per chat: the Depth chip next to Web in the GUI, `/depth` in the REPL, or `--depth` on the command line. The table is `DEPTHS` in `src/llm/depth.py`.
+
+| Depth            | Soft limit | Hard limit | Sub-agents per turn |
+| ---------------- | ---------- | ---------- | ------------------- |
+| Quick            | 6          | 12         | none                |
+| Normal (default) | 15         | 30         | 3                   |
+| Research         | 50         | 100        | 8                   |
+
+The system prompt states both limits and a line on what the depth asks for. Every round of tool results ends with a count, such as `[12 calls made · aim to answer by 15]`, so the limits never come as a surprise. The round that reaches the soft limit also tells the model it very likely has enough, and should answer unless something essential is missing (`SOFT_NUDGE` in `src/llm/chat.py`). At the hard limit, the model gets one more round with tools switched off, so the turn still ends in an answer.
 
 ## Failures
 
@@ -36,6 +44,7 @@ Models drift over a long run, so the loop works around the usual ways they go wr
 - **Tool calls written as text.** Sometimes a reply writes its call out instead of making it: as JSON at the end, in a code fence, as `fetch_url({...})`, or as Kimi, DeepSeek or Qwen tool-call tokens leaking through. The call is rewritten in history as a real call and run. If the attempt can't be read, the model is asked once to call the tool properly, so the turn doesn't end on it.
 - **Damaged arguments** are repaired: fenced, wrapped in prose, with trailing commas, single-quoted, or JSON inside a string. A tool name like `functions.fetch_url` is matched to `fetch_url`. Errors that can't be repaired show the tool's parameters and an example call. An unknown tool name gets a suggestion of the closest real one.
 - **No progress.** After three failed calls in a row, the result says so, lists them, and tells the model to change approach or move on.
+- **Searching without reading.** After 8 searches in a row (`SEARCH_STREAK` in `src/llm/tools.py`) with no page read, page search or note in between, the result tells the model to read the most promising result it has or answer. A repeated call answered from memory doesn't count either way. Each sub-agent keeps its own count.
 - **Fading instructions.** Every eight calls (`REMIND_EVERY`), a tool result restates the few rules that matter most, near the end of the context where the model is looking.
 
 A turn where any of this happened ends with a count, for example `harness: 2 tool calls recovered from text, 1 no-progress warning`, so you can see how much a model leaned on it. `session.last_events` holds the same counts.
@@ -68,7 +77,7 @@ For many independent items that each need several calls, the model can hand an i
 - Delegations in one reply run at the same time, at most four at once (`MAX_PARALLEL` in `src/llm/delegate.py`). Their tool calls show up prefixed with the item (`[Via Carota] fetch_url(…)`).
 - Sub-agents share the parent's page cache and its memory of failed calls and blocking sites. They can't delegate further.
 - When `item` is named, the report's status and summary go straight into the notes.
-- A turn may start 8 sub-agents (`max_delegates` on `ChatSession`; 0 turns delegating off), each with 20 tool calls (`delegate_budget`). Their tokens and harness counts are added to the turn's.
+- How many sub-agents a turn may start depends on its depth (`max_delegates` on `ChatSession`; 0 turns delegating off, as Quick does). Each gets a soft limit of 12 tool calls (`DELEGATE_SOFT_BUDGET`) and a hard limit of 20 (`delegate_budget`), and isn't told the chat's depth. Their tokens and harness counts are added to the turn's.
 - Stopping a turn tells running sub-agents to stop at their next step.
 
 ## Reddit

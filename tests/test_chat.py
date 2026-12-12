@@ -167,10 +167,11 @@ def test_message_without_reasoning_has_zero_seconds(make_session: Any) -> None:
 
 
 def test_web_guidance_scales_effort_and_names_the_budget(make_session: Any) -> None:
-    session = make_session(tools=web_toolbox(), tool_budget=25)
+    session = make_session(tools=web_toolbox(), tool_budget=25, soft_budget=10)
     prompt = session.system_prompt()
     assert "One or two targeted searches are usually enough" not in prompt
-    assert "up to 25" in prompt
+    assert "10" in prompt
+    assert "25" in prompt
     assert "notes" in prompt
 
 

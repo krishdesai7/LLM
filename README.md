@@ -101,6 +101,7 @@ Options:
 | `-s, --system TEXT`       | chat, ask      | System prompt, added after the built-in preamble.           |
 | `-t, --temperature N`     | chat, ask      | Sampling temperature.                                       |
 | `--web / --no-web`        | chat, ask      | Let the model search and fetch pages. Default off.          |
+| `--depth LEVEL`           | chat, ask      | Research depth with `--web`: quick, normal or research. Default normal. |
 | `--markdown / --stream`   | chat, ask      | Render the reply as markdown once complete. Default stream. |
 | `--no-reasoning`          | chat           | Hide streamed reasoning traces.                             |
 | `--port N`                | gui            | Port on 127.0.0.1. Default 8765.                            |
@@ -150,6 +151,7 @@ In-chat commands:
 | `/history`        | Replay the conversation.                                              |
 | `/save [path]`    | Write the transcript as markdown.                                     |
 | `/web`            | Toggle web search and page fetching.                                  |
+| `/depth [level]`  | Show or set the research depth: quick, normal or research.            |
 | `/markdown`       | Toggle rendered markdown or live streaming.                           |
 | `/temp 0.7`       | Set the sampling temperature.                                         |
 | `/providers`      | Show which providers have keys.                                       |
@@ -175,7 +177,7 @@ The latest release is …
 
 What to expect:
 
-- A turn makes at most 60 tool calls. Each sub-agent gets 20 more, and a turn starts at most 8 of them. When the budget runs out, the model answers with what it has.
+- How many tool calls a turn makes depends on its depth: Quick, Normal (the default) or Research. The model is nudged to answer at a soft limit, and must answer at a hard one. See [the turn budget](docs/web-access.md#turn-budget).
 - Pages are read 6,000 characters at a time (25,000 for Reddit threads). Responses are capped at 2 MB.
 - `fetch_url` refuses non-public addresses (loopback, private ranges, link-local, cloud metadata), including on redirects.
 - A site behind a serious bot check comes back as blocked. After two blocks, that site isn't fetched again in the conversation.
@@ -260,6 +262,8 @@ uv run llm eval -m kimi-k3 --no-delegate         # without sub-agents
 uv run llm eval my-suite.toml -m kimi-k3         # your own tasks
 ```
 
+Runs use the Normal depth unless you pass `--depth`: at most 30 tool calls and 3 sub-agents. Runs saved before depth existed had 60 calls and 8 sub-agents; `--depth research --budget 60` comes closest to that, though it adds a soft limit at 30. Each saved run records its depth and the limits it actually had.
+
 | Option          | Meaning                                                                  |
 | --------------- | ------------------------------------------------------------------------ |
 | `-m, --model`   | Model to evaluate. Required; repeat it for more models.                  |
@@ -269,7 +273,8 @@ uv run llm eval my-suite.toml -m kimi-k3         # your own tasks
 | `--offline`     | Use only recorded pages and searches.                                    |
 | `--record`      | Record every page and search afresh. Can't be combined with `--offline`. |
 | `--no-delegate` | Run without sub-agents.                                                  |
-| `--budget N`    | Tool calls per task.                                                     |
+| `--depth LEVEL` | Research depth: quick, normal or research. Default normal.               |
+| `--budget N`    | Tool calls per task: the hard limit, with half as the soft limit. Overrides the depth's. |
 
 The built-in suite's task ids are `python-releases`, `package-licenses`, `teapot`, `walrus`, `re-flags`, `database-licenses` and `nyc-italian-vegetarian`. Their checks are settled facts that take real agentic work to collect: fanning out over several sources, reading long pages, chasing one fact across two documents. Each check is a list of regular expressions, and a match for any of them in the final answer counts. `forbid` checks flag wrong claims. `nyc-italian-vegetarian`, the r/FoodNYC fan-out this harness was built for, has no checks because its right answer changes over time. Judge that task by how the run went and by reading its answer.
 

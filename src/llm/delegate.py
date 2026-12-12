@@ -35,17 +35,17 @@ if TYPE_CHECKING:
 __all__ = [
     "DELEGATE",
     "DELEGATE_BUDGET",
-    "MAX_DELEGATES",
+    "DELEGATE_SOFT_BUDGET",
     "MAX_PARALLEL",
     "SUBAGENT_PROMPT",
     "is_delegate",
     "run_all",
 ]
 
-#: Sub-agents one turn may start.
-MAX_DELEGATES: Final[int] = 8
 #: Tool calls each sub-agent may make.
 DELEGATE_BUDGET: Final[int] = 20
+#: Calls after which a sub-agent is told it very likely has enough.
+DELEGATE_SOFT_BUDGET: Final[int] = 12
 #: Sub-agents running at once. Providers cap concurrent requests per key, and
 #: a sub-agent is a stream of requests of its own.
 MAX_PARALLEL: Final[int] = 4
@@ -237,6 +237,8 @@ def spawn(parent: ChatSession) -> ChatSession:
         system=SUBAGENT_PROMPT,
         messages=[],
         tools=parent.tools.child() if parent.tools is not None else None,
+        depth=None,
+        soft_budget=DELEGATE_SOFT_BUDGET,
         tool_budget=parent.delegate_budget,
         max_delegates=0,
         delegates_used=0,

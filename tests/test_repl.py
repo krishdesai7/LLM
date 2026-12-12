@@ -124,3 +124,38 @@ def test_history_file_honours_xdg_state_home(
 def test_history_file_defaults_to_local_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     assert repl.history_file() == Path.home() / ".local" / "state" / "llm" / "history"
+
+
+def test_depth_sets_the_limits(drive: Any, make_session: Any) -> None:
+    session = make_session()
+    out = drive(["/depth research"], session)
+    assert (session.depth, session.tool_budget) == ("research", 100)
+    assert "aims for 50 tool calls, at most 100" in out
+
+
+def test_depth_alone_shows_the_current_one(drive: Any, make_session: Any) -> None:
+    out = drive(["/depth"], make_session())
+    assert "normal depth" in out
+    assert "aims for 15" in out
+
+
+def test_an_unknown_depth_is_a_warning(drive: Any, make_session: Any) -> None:
+    session = make_session()
+    out = drive(["/depth deep"], session)
+    assert "quick, normal or research" in out
+    assert session.depth == "normal"
+
+
+def test_help_lists_depth(drive: Any, make_session: Any) -> None:
+    assert "/depth" in drive(["/help"], make_session())
+
+
+def test_depth_with_web_off_says_when_it_applies(drive: Any, make_session: Any) -> None:
+    assert "applies when web is on" in drive(["/depth quick"], make_session())
+
+
+def test_depth_with_web_on_says_nothing_extra(drive: Any, make_session: Any) -> None:
+    from llm.tools import web_toolbox
+
+    out = drive(["/depth quick"], make_session(tools=web_toolbox()))
+    assert "applies when web is on" not in out
