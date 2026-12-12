@@ -316,7 +316,7 @@ def eval_(
         bool, typer.Option("--no-delegate", help="Run without sub-agents.")
     ] = False,
     budget: Annotated[
-        int | None, typer.Option("--budget", help="Tool calls per task.")
+        int | None, typer.Option("--budget", min=1, help="Tool calls per task.")
     ] = None,
     depth_name: Annotated[
         str,

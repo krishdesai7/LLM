@@ -16,16 +16,21 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 from .. import web
+from ..registry import LLMError
 
 if TYPE_CHECKING:
     from pathlib import Path
     from types import TracebackType
 
-__all__ = ["Cassette", "Mode"]
+__all__ = ["Cassette", "Mode", "SuiteError"]
 
 #: ``auto`` replays what is recorded and records what is new; ``record``
 #: starts the recording afresh; ``offline`` uses only what is recorded.
 Mode = Literal["auto", "record", "offline"]
+
+
+class SuiteError(LLMError):
+    """A suite or cassette file is missing, unreadable, or malformed."""
 
 
 class Cassette:
@@ -44,9 +49,13 @@ class Cassette:
         # A fresh recording replaces the old one even if it ends up empty.
         self._changed = self.mode == "record"
         if self.mode != "record" and self.path.is_file():
-            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            saved = _load_cassette(self.path)
             for kind in self._entries:
-                self._entries[kind].update(saved.get(kind, {}))
+                section = saved.get(kind, {})
+                if not isinstance(section, dict):
+                    msg = f"invalid cassette section {kind!r} at {self.path}"
+                    raise SuiteError(msg)
+                self._entries[kind].update(section)
         network: web.Network = self
         self._outer, web.recorder = web.recorder, network
         return self
@@ -64,7 +73,7 @@ class Cassette:
     # -- the two network calls, as web.Network --------------------------------
 
     def read(self, url: str) -> str:
-        key = url.strip().partition("#")[0].rstrip("/")
+        key = web.normalize_url(url)
         entry = self._replay("read", key)
         if entry is None:
             if self.mode == "offline":
@@ -147,3 +156,15 @@ def _error(recorded: dict[str, Any]) -> web.WebError:
             retry_after=fields.get("retry_after"),
         )
     return web.WebError(recorded.get("message", "recorded error"))
+
+
+def _load_cassette(path: Path) -> dict[str, Any]:
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        msg = f"could not read cassette at {path}: {exc}"
+        raise SuiteError(msg) from exc
+    if not isinstance(saved, dict):
+        msg = f"invalid cassette at {path}: expected a JSON object"
+        raise SuiteError(msg)
+    return saved

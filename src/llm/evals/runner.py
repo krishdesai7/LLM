@@ -17,9 +17,8 @@ from rich.table import Table
 from .. import depth as depths
 from ..chat import ChatSession
 from ..ledger import Ledger
-from ..registry import LLMError
 from ..tools import web_toolbox
-from .cassette import Cassette, Mode
+from .cassette import Cassette, Mode, SuiteError
 
 if TYPE_CHECKING:
     from collections import Counter
@@ -42,10 +41,6 @@ INTERVENTIONS: Final[tuple[str, ...]] = (
     "stalled",
     "searching",
 )
-
-
-class SuiteError(LLMError):
-    """A suite file is missing, unreadable, or malformed."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,10 +121,20 @@ def load_suite(path: Path | None = None) -> list[Task]:
     except (OSError, tomllib.TOMLDecodeError) as exc:
         msg = f"could not read the suite at {path}: {exc}"
         raise SuiteError(msg) from exc
-    tasks = [_task(raw, path) for raw in data.get("task", [])]
+    raw_tasks = data.get("task", [])
+    if not isinstance(raw_tasks, list):
+        msg = f"`task` in {path} must be a list of [[task]] tables"
+        raise SuiteError(msg)
+    tasks = [_task(raw, path) for raw in raw_tasks]
     if not tasks:
         msg = f"{path} has no [[task]] entries"
         raise SuiteError(msg)
+    seen: set[str] = set()
+    for task in tasks:
+        if task.id in seen:
+            msg = f"duplicate task id {task.id!r} in {path}"
+            raise SuiteError(msg)
+        seen.add(task.id)
     return tasks
 
 
@@ -146,23 +151,43 @@ def _validate_task_id(task_id: str, source: Path | None = None) -> str:
 
 
 def _task(raw: Any, path: Path) -> Task:
-    if not isinstance(raw, dict) or not raw.get("id") or not raw.get("prompt"):
-        msg = f"every [[task]] in {path} needs an id and a prompt"
+    if not isinstance(raw, dict):
+        msg = f"every [[task]] in {path} must be a table"
         raise SuiteError(msg)
-    task_id = _validate_task_id(str(raw["id"]), path)
+    raw_id, raw_prompt = raw.get("id"), raw.get("prompt")
+    if not isinstance(raw_id, str) or not isinstance(raw_prompt, str) or not raw_id or not raw_prompt.strip():
+        msg = f"every [[task]] in {path} needs a string id and prompt"
+        raise SuiteError(msg)
+    task_id = _validate_task_id(raw_id, path)
+    expect = raw.get("expect", [])
+    forbid = raw.get("forbid", [])
+    notes = raw.get("notes", "")
+    if not isinstance(expect, list) or not isinstance(forbid, list):
+        msg = f"`expect` and `forbid` in task {task_id!r} ({path}) must be lists"
+        raise SuiteError(msg)
+    if not isinstance(notes, str):
+        msg = f"`notes` in task {task_id!r} ({path}) must be a string"
+        raise SuiteError(msg)
     return Task(
         id=task_id,
-        prompt=" ".join(str(raw["prompt"]).split()),
-        expect=[_check(c, raw["id"], path) for c in raw.get("expect", [])],
-        forbid=[_check(c, raw["id"], path) for c in raw.get("forbid", [])],
-        notes=" ".join(str(raw.get("notes", "")).split()),
+        prompt=" ".join(raw_prompt.split()),
+        expect=[_check(c, task_id, path) for c in expect],
+        forbid=[_check(c, task_id, path) for c in forbid],
+        notes=" ".join(notes.split()),
     )
 
 
 def _check(raw: Any, task: str, path: Path) -> Check:
     patterns = raw.get("any") if isinstance(raw, dict) else None
-    if not isinstance(patterns, list) or not patterns or not raw.get("name"):
-        msg = f"each check in task {task!r} ({path}) needs a name and a list `any`"
+    raw_name = raw.get("name") if isinstance(raw, dict) else None
+    if (
+        not isinstance(patterns, list)
+        or not patterns
+        or not all(isinstance(p, str) for p in patterns)
+        or not isinstance(raw_name, str)
+        or not raw_name.strip()
+    ):
+        msg = f"each check in task {task!r} ({path}) needs a string name and list `any`"
         raise SuiteError(msg)
     for pattern in patterns:
         try:
@@ -170,15 +195,16 @@ def _check(raw: Any, task: str, path: Path) -> Check:
         except re.error as exc:
             msg = f"bad pattern {pattern!r} in task {task!r}: {exc}"
             raise SuiteError(msg) from exc
-    return Check(str(raw["name"]), [str(p) for p in patterns])
+    return Check(raw_name, list(patterns))
 
 
 # -- scoring --------------------------------------------------------------------
 
 
 def score(task: Task, answer: str) -> Score:
-    met = [check.name for check in task.expect if check.matches(answer)]
-    missed = [check.name for check in task.expect if check.name not in met]
+    matched = [(check.name, check.matches(answer)) for check in task.expect]
+    met = [name for name, hit in matched if hit]
+    missed = [name for name, hit in matched if not hit]
     wrong = [check.name for check in task.forbid if check.matches(answer)]
     return Score(met=met, missed=missed, wrong=wrong)
 
@@ -204,9 +230,12 @@ def run_task(
     """
     session = ChatSession(ref=ref, client=client, tools=web_toolbox())
     depths.apply(session, depth)
-    if budget:  # an explicit budget sets the hard limit, with half as the soft one
+    if budget is not None:  # explicit budget sets hard limit, with half as soft
+        if budget < 0:
+            msg = f"budget must be non-negative, got {budget}"
+            raise SuiteError(msg)
         session.tool_budget = budget
-        session.soft_budget = max(1, budget // 2)
+        session.soft_budget = min(budget, max(1, budget // 2))
     if not delegates:
         session.max_delegates = 0
     task_id = _validate_task_id(task.id)
@@ -297,6 +326,10 @@ def save(runs: Sequence[Run], suite: Path) -> Path:
 
 def report(runs: Sequence[Run]) -> tuple[Table, Table]:
     """Two tables: every run, then each model's totals."""
+    return _detail_table(runs), _totals_table(runs)
+
+
+def _detail_table(runs: Sequence[Run]) -> Table:
     detail = Table(title="Runs", title_justify="left")
     for column in (
         "model",
@@ -310,8 +343,9 @@ def report(runs: Sequence[Run]) -> tuple[Table, Table]:
         "notes",
         "tokens",
         "secs",
+        "error",
     ):
-        right = column not in {"model", "task"}
+        right = column not in {"model", "task", "error"}
         detail.add_column(column, justify="right" if right else "left")
     for run in runs:
         detail.add_row(
@@ -326,7 +360,12 @@ def report(runs: Sequence[Run]) -> tuple[Table, Table]:
             f"{run.finished_items}/{run.items}" if run.items else "",
             f"{run.tokens:,}",
             f"{run.seconds:g}",
+            _clip_error(run.error),
         )
+    return detail
+
+
+def _totals_table(runs: Sequence[Run]) -> Table:
     totals = Table(title="By model", title_justify="left")
     for column in (
         "model",
@@ -336,6 +375,7 @@ def report(runs: Sequence[Run]) -> tuple[Table, Table]:
         "calls",
         "failed %",
         "helped",
+        "agents",
         "tokens",
         "secs",
     ):
@@ -352,10 +392,16 @@ def report(runs: Sequence[Run]) -> tuple[Table, Table]:
             str(calls),
             f"{sum(run.failed for run in mine) / calls:.0%}" if calls else "—",
             str(sum(run.interventions for run in mine)),
+            str(sum(run.events.get("delegated", 0) for run in mine)),
             f"{sum(run.tokens for run in mine):,}",
             f"{sum(run.seconds for run in mine):g}",
         )
-    return detail, totals
+    return totals
+
+
+def _clip_error(error: str, limit: int = 60) -> str:
+    flat = " ".join(error.split())
+    return flat if len(flat) <= limit else f"{flat[: limit - 1]}…"
 
 
 def _coverage(run: Run) -> str:
