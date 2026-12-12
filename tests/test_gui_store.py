@@ -87,7 +87,7 @@ def test_complete_tool_run_is_kept(store: ChatStore) -> None:
     assert len(store.load(chat_id).messages) == 4
 
 
-def test_partial_tool_run_drops_the_assistant_and_its_results(
+def test_partial_tool_run_preserves_siblings(
     store: ChatStore,
 ) -> None:
     chat_id = store.create(SETTINGS)
@@ -97,7 +97,10 @@ def test_partial_tool_run_drops_the_assistant_and_its_results(
         Message("tool", "r", tool_call_id="c1"),
     ):
         store.append_message(chat_id, message)
-    assert [m.role for m in store.load(chat_id).messages] == ["user"]
+    loaded = store.load(chat_id).messages
+    assert loaded[-2].content == "r"
+    assert loaded[-1].tool_call_id == "c2"
+    assert "unknown" in loaded[-1].content
 
 
 def test_summaries_newest_first_and_title_trimmed(
@@ -178,6 +181,12 @@ def test_a_dangling_tool_run_in_the_middle_keeps_later_messages(
         store.append_message(chat_id, message)
     assert [(m.role, m.content) for m in store.load(chat_id).messages] == [
         ("user", "first"),
+        ("assistant", ""),
+        ("tool", "r"),
+        (
+            "tool",
+            "Error: interrupted, outcome unknown. Inspect before retry.",
+        ),
         ("user", "second"),
         ("assistant", "reply"),
     ]
@@ -379,10 +388,10 @@ def test_partial_assistant_text_and_reasoning_survive_incomplete_tools(
     )
     store.append_message(chat_id, Message("tool", "r1", tool_call_id="c1"))
     loaded = store.load(chat_id).messages
-    assert [(m.role, m.content, m.tool_calls, m.reasoning) for m in loaded] == [
-        ("user", "hi", [], ""),
-        ("assistant", "Let me check that.", [], "thinking hard"),
-    ]
+    assert loaded[1].reasoning == "thinking hard"
+    assert loaded[1].content == "Let me check that."
+    assert loaded[2].content == "r1"
+    assert loaded[3].tool_call_id == "c2"
 
 
 def test_leading_blank_lines_and_damaged_initial_settings_recover(

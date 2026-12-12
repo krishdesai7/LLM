@@ -13,11 +13,12 @@ toggling the tools, or switching models, and clearing the chat clears it.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
-from . import repair
+from . import evidence, repair
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DELEGATE",
+    "DETAILS",
     "FINDING_CHARS",
     "RECORD",
     "STATUSES",
@@ -33,6 +35,7 @@ __all__ = [
     "normalize_status",
     "paired_calls",
     "report",
+    "scoped",
 ]
 
 #: The tool's name, as the model calls it.
@@ -72,18 +75,25 @@ NOTES_CHARS: Final[int] = 8_000
 @dataclass(slots=True)
 class _Entry:
     name: str
+    identity: str
+    attributes: dict[str, str] = field(default_factory=dict)
     status: str = "todo"
     #: ``(finding, source)`` pairs, oldest first
     findings: list[tuple[str, str]] = field(default_factory=list)
 
     def lines(self, *, compact: bool = False, all_latest: bool = False) -> list[str]:
-        lines = [f"- {self.name} [{_LABELS[self.status]}]"]
+        meta = " ".join(f"{k}={v[:100]}" for k, v in self.attributes.items())
+        lines = [
+            f"- {self.identity} {self.name[:160]} "
+            f"[{_LABELS[self.status]}] {meta}".rstrip()
+        ]
         shown = self.findings
         trim = all_latest or (compact and self.status in {"done", "dead_end"})
         if trim and len(shown) > 1:
             lines.append(f"  - ({len(shown) - 1} earlier findings not shown)")
             shown = shown[-1:]
         for finding, source in shown:
+            finding, source = _clip(finding), _clip(source)
             if finding and source:
                 lines.append(f"  - {finding} ({source})")
             elif finding:
@@ -120,11 +130,36 @@ def paired_calls(messages: Sequence[Message]) -> Iterator[tuple[int, ToolCall]]:
                 yield result, call
 
 
+def scoped(messages: Sequence[Message]) -> Sequence[Message]:
+    for i in reversed(range(len(messages))):
+        if (turn := messages[i].turn) and turn.fresh:
+            return messages[i:]
+    return messages
+
+
+DETAILS = {
+    "priority",
+    "next_step",
+    "blocker",
+    "reopen",
+    "evidence",
+    "alias",
+    "qualifier",
+    "support",
+    "opposes",
+    "quote",
+    "parent",
+    "supersedes",
+}
+
+
 class Ledger:
     """Items the model is researching, in the order it first recorded them."""
 
     def __init__(self) -> None:
         self._entries: dict[str, _Entry] = {}
+        self.sources: dict[str, evidence.Snapshot] = {}
+        self._ids: dict[str, str] = {}
 
     def __bool__(self) -> bool:
         return bool(self._entries)
@@ -133,27 +168,112 @@ class Ledger:
     def from_messages(cls, messages: Sequence[Message]) -> Ledger:
         """The ledger as the conversation's successful ``record`` calls left it."""
         ledger = cls()
+        messages = scoped(messages)
+        for message in messages:
+            if message.turn:
+                ledger.sources.update(message.turn.snapshots.copy())
         for index, call in paired_calls(messages):
             tool = repair.canonical_name(call.name, (RECORD, DELEGATE))
             result = messages[index].content
-            if tool is None or result.startswith("Error:"):
+            if tool is None or (tool == RECORD and result.startswith("Error:")):
                 continue
             try:
                 args, _ = repair.parse_arguments(call.arguments)
                 if tool == RECORD:
                     ledger.apply(args)
                 elif isinstance(args.get("item"), str):
-                    ledger.apply(_from_report(args["item"], result))
+                    ledger._assignment(args, result)
             except ValueError:
                 continue
         return ledger
+
+    def _assignment(self, args: dict[str, Any], result: str) -> None:
+        if result.startswith("Error:"):
+            self.apply(
+                {
+                    "item": args["item"],
+                    "status": "in_progress",
+                    "blocker": result[:300],
+                    "next_step": args.get("task", ""),
+                }
+            )
+        else:
+            self.apply(_from_report(args["item"], result))
 
     def names(self) -> list[str]:
         return [entry.name for entry in self._entries.values()]
 
     def status_of(self, name: str) -> str | None:
-        entry = self._entries.get(_key(name))
+        entry = self._entries.get(self._lookup(name))
         return entry.status if entry else None
+
+    def _lookup(self, name: str) -> str:
+        key = _key(name)
+        return self._ids.get(key, key)
+
+    def inspect(self, ref: str = "index", cursor: int = 0) -> str:
+        if ref == "index":
+            rows = [f"{e.identity} {e.status} {e.name}" for e in self._entries.values()]
+            rows.extend(s.label() for s in self.sources.values())
+            return evidence.page("\n".join(rows), cursor)
+        if ref in self.sources:
+            s = self.sources[ref]
+            return evidence.page(
+                f"{s.label()} {s.observed} {s.sha256}\n{s.text}", cursor
+            )
+        entry = self._entries.get(self._lookup(ref))
+        if not entry:
+            raise ValueError("unknown item or snapshot, inspect index")
+        return evidence.page(
+            json.dumps(
+                {
+                    "id": entry.identity,
+                    "item": entry.name,
+                    "status": entry.status,
+                    "details": entry.attributes,
+                    "findings": entry.findings,
+                },
+                ensure_ascii=False,
+            ),
+            cursor,
+        )
+
+    @property
+    def gaps(self) -> list[str]:
+        return [
+            e.identity
+            for e in self._entries.values()
+            if e.status in ("todo", "in_progress")
+            or e.attributes.get("evidence") == "disputed"
+        ]
+
+    def _details(self, args: Mapping[str, Any]) -> dict[str, str]:
+        fields = {
+            k: _text_arg(args, k, "text").strip()
+            for k in sorted(DETAILS)
+            if args.get(k) is not None
+        }
+        for key in ("support", "opposes"):
+            if (ref := fields.get(key)) and (
+                ref not in self.sources or self.sources[ref].lead
+            ):
+                raise ValueError(f"{key} must name an observed passage")
+        if quote := fields.get("quote"):
+            source = self.sources.get(fields.get("support", ""))
+            if not source or quote not in source.text:
+                raise ValueError("quote must occur verbatim in support")
+        if fields.get("evidence") == "supported" and not fields.get("support"):
+            raise ValueError("supported needs a passage ID")
+        if fields.get("opposes"):
+            fields["evidence"] = "disputed"
+        if fields.get("evidence", "insufficient") not in {
+            "supported",
+            "disputed",
+            "insufficient",
+            "superseded",
+        }:
+            raise ValueError("unknown evidence disposition")
+        return fields
 
     def apply(self, args: Mapping[str, Any]) -> str:
         """Record one call's worth of notes; return a line confirming it.
@@ -161,28 +281,56 @@ class Ledger:
         Raises ``ValueError`` saying what was wrong, and changes nothing then.
         """
         names, item, status, finding, source = _validate_args(args)
+        fields = self._details(args)
+        item = self._identify(item, fields)
         added = [name for name in names if self._entry(name)]
         parts: list[str] = []
         if names:
             parts.append(f"added {len(added)} to do" if added else "already in notes")
         if item:
             self._entry(item)
-            entry = self._entries[_key(item)]
+            entry = self._entries[self._lookup(item)]
+            entry.attributes.update(fields)
+            if alias := fields.get("alias"):
+                self._ids.setdefault(_key(alias), _key(entry.name))
             if status:
                 entry.status = status
-            note = (_clip(finding), source)
+            refs = " ".join(
+                f"{key}={fields[key]}"
+                for key in ("support", "opposes", "quote", "evidence", "supersedes")
+                if fields.get(key)
+            )
+            note = (finding, " ".join(filter(None, (source, refs))))
             if any(note) and note not in entry.findings:
                 entry.findings.append(note)
             parts.append(f"{entry.name} is {_LABELS[entry.status]}")
-            if note[0] != finding:
-                parts.append(f"finding shortened to {FINDING_CHARS} characters")
+            if len(finding) > FINDING_CHARS:
+                parts.append(f"finding preview shortened to {FINDING_CHARS} characters")
         return "Recorded: " + "; ".join(parts) + "."
+
+    def _identify(self, item: str, fields: dict[str, str]) -> str:
+        if fields and not item:
+            raise ValueError("details need an item")
+        if fields.get("qualifier"):
+            item = f"{item} ({fields['qualifier']})"
+        if alias := fields.get("alias"):
+            owner = self._lookup(alias)
+            if owner in self._entries and owner != self._lookup(item):
+                raise ValueError("alias already belongs to another item")
+        return item
 
     def render(self) -> str:
         """The notes, for the end of a request; empty if there are none."""
         if not self._entries:
             return ""
-        entries = list(self._entries.values())
+        entries = sorted(
+            self._entries.values(),
+            key=lambda e: (
+                e.attributes.get("evidence") != "disputed",
+                e.attributes.get("priority") != "high",
+                e.status in {"done", "dead_end"},
+            ),
+        )
         counts = [
             f"{n} {_LABELS[status]}"
             for status in STATUSES
@@ -195,18 +343,22 @@ class Ledger:
         )
         still = [e.name for e in entries if e.status in {"todo", "in_progress"}]
         footer = f"Still to do: {', '.join(still)}." if still else ""
+        if len(footer) > 600:
+            footer = f"{len(still)} open. Use inspect(index) for all items."
         body = _compact_body(entries, header=header, footer=footer)
         lines = [header, *body]
         if footer:
             lines.append(footer)
-        return "\n".join(lines) + "]"
+        return ("\n".join(lines) + "]")[:NOTES_CHARS]
 
     def _entry(self, name: str) -> bool:
         """Make sure ``name`` has an entry; say whether it is new."""
-        key = _key(name)
+        key = self._lookup(name)
         if key in self._entries:
             return False
-        self._entries[key] = _Entry(name)
+        identity = f"W{len(self._entries) + 1}"
+        self._entries[key] = _Entry(name, identity)
+        self._ids[_key(identity)] = key
         return True
 
 
@@ -244,7 +396,7 @@ def _validate_args(
     item = " ".join(_text_arg(args, "item", "a name").split())
     raw_status = args.get("status")
     status = _status(raw_status) if raw_status is not None else None
-    finding = " ".join(_text_arg(args, "finding", "text").split())
+    finding = _text_arg(args, "finding", "text").strip()
     source = _text_arg(args, "source", "text").strip()
     if not item and not names:
         msg = "give an item to record (or items, to add several at once)"
@@ -274,7 +426,7 @@ def _compact_body(entries: list[_Entry], *, header: str, footer: str) -> list[st
 
 def _truncate_lines(body: list[str], budget: int) -> list[str]:
     kept: list[str] = []
-    marker = "- ... (notes truncated to fit budget)"
+    marker = "- ... (notes truncated, use inspect index)"
     used = len(marker) + 1
     for line in body:
         if used + len(line) + 1 > budget:
@@ -292,7 +444,9 @@ def _from_report(item: str, result: str) -> dict[str, Any]:
         msg = "not a sub-agent report"
         raise ValueError(msg)
     body = result.split("\n\n", 1)[1] if "\n\n" in result else ""
-    summary = _report_summary(body)
+    summary = "\n".join(
+        p for p in body.splitlines() if not p.startswith("#")
+    ).strip() or _report_summary(body)
     return {
         "item": item,
         "status": match.group(1),

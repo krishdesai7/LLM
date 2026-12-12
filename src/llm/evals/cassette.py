@@ -97,13 +97,22 @@ class Cassette:
 
     def read(self, url: str) -> str:
         key: str = web.normalize_url(url)
-        entry = self._obtain("read", key, lambda: {"text": web.live_read(url)})
+
+        def acquire() -> dict[str, str]:
+            text = web.live_read(url)
+            if isinstance(text, web.Document):
+                return {"text": text, "destination": text.destination}
+            return {"text": text}
+
+        entry = self._obtain("read", key, acquire)
         if entry is None:
             raise web.FetchError(
                 "unreachable", url, detail="not in the recording (offline run)"
             )
         if "error" in entry:
             raise _error(recorded=entry["error"])
+        if "destination" in entry:
+            return web.Document(entry["text"], entry["destination"])
         return entry["text"]
 
     def search(

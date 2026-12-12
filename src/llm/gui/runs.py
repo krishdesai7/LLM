@@ -13,6 +13,7 @@ import asyncio
 import threading
 import time
 from contextlib import closing, suppress
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from openai import OpenAIError
@@ -156,6 +157,7 @@ class ChatRun:
         try:
             if self._startup_error is not None:
                 raise self._startup_error
+            session.cancel = self._cancel
             session.trace = Trace(
                 lambda event: self.store.append_trace(self.chat_id, event)
             )
@@ -202,7 +204,17 @@ class ChatRun:
             )
         finally:
             session.trace = Trace()
+            session.cancel = threading.Event()
+            self._show_partial(session)
             self._finish(persisted)
+
+    def _show_partial(self, session: ChatSession) -> None:
+        if (
+            session.messages
+            and session.messages[-1].content.startswith("Stopped: partial research.")
+            and self.turn.outcome == Outcome.FAILED
+        ):
+            self._emit({"type": "text", "text": session.messages[-1].content})
 
     def _finish(self, persisted: int) -> None:
         """Save what is left and end the run. ``done`` is sent no matter what."""
@@ -232,6 +244,14 @@ class ChatRun:
                     "cancelled": self._cancel.is_set(),
                     "outcome": self.turn.outcome,
                     "workers": self.turn.workers,
+                    **(
+                        {
+                            "snapshots": asdict(self.turn)["snapshots"],
+                            "used": self.turn.used,
+                        }
+                        if self.turn.snapshots
+                        else {}
+                    ),
                 }
             )
             self._done.set()
@@ -297,12 +317,14 @@ class RunManager:
         owner: str,
         *,
         prepare: Callable[[], None] | None = None,
+        fresh: bool = False,
     ) -> ChatRun:
         with self._lock:
             current = self._runs.get(chat_id)
             if current is not None and not current.finished:
                 raise RunBusyError(chat_id)
             run = ChatRun(chat_id, session, store, prompt, owner, prepare=prepare)
+            run.turn.fresh = fresh
             self._runs[chat_id] = run
             self._beats[owner] = self._clock()
         run.start()

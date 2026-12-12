@@ -3,7 +3,7 @@
 Scripted requests to reddit.com get a JavaScript challenge, a login wall or a
 403, so :func:`llm.web.fetch` hands Reddit URLs here. Two routes:
 
-* a self-hosted Redlib instance (``$LLM_REDDIT_URL``) serves the whole thread,
+* a self-hosted Redlib instance (``$LLM_REDDIT_URL``) serves a rendered thread,
   and its markup is parsed into a compact comment tree. If that URL is on this
   machine and nothing is answering, the ``redlib`` binary is started for the
   rest of the session;
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import atexit
 import contextvars
+import json
 import os
 import re
 import shutil
@@ -29,10 +30,10 @@ import time
 # entities and expat (>= 2.4.1) caps entity expansion; input is Reddit's feed
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Literal, override
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
@@ -321,7 +322,8 @@ def _via_redlib(base: str, path: str) -> str:
         response = client.get(f"{base}{path}")
         if response.is_error:
             raise web.WebError(_redlib_failure(client, base, path, response))
-    return render_redlib(response.text) or web.html_to_text(
+    sort = parse_qs(urlparse(path).query).get("sort", ["default"])[0]
+    return render_redlib(response.text, sort=sort) or web.html_to_text(
         response.text, base_url=_SITE
     )
 
@@ -379,6 +381,10 @@ class _Comment:
     score: str = ""
     body: str = ""
     op: bool = False
+    id: str = ""
+    parent: str = ""
+    permalink: str = ""
+    links: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -435,7 +441,11 @@ class _RedlibParser(HTMLParser):
             return
         if tag == "div" and "comment" in classes:
             depth = sum(isinstance(entry.owner, _Comment) for entry in self._open)
-            comment = _Comment(depth)
+            comment = _Comment(
+                depth,
+                id=values.get("id") or f"local-{len(self.comments) + 1}",
+                parent=owner.id if isinstance(owner, _Comment) else "post",
+            )
             self.comments.append(comment)
             self._push(tag, owner=comment)
             return
@@ -461,12 +471,27 @@ class _RedlibParser(HTMLParser):
         for name, attr_field in _ATTR_FIELDS.items():
             if name in classes and not getattr(owner, attr_field):
                 setattr(owner, attr_field, _short_date(values.get("title") or ""))
+        if isinstance(owner, _Comment) and tag == "a":
+            self._comment_link(owner, classes, values.get("href"))
         if isinstance(owner, _Comment) and "op" in classes:
             owner.op = True
         if isinstance(owner, _Post) and tag == "a" and self._field() == "title":
             href = (values.get("href") or "").strip()
             if href and not href.startswith("#"):
                 owner.url = urljoin(_SITE, href)
+
+    def _comment_link(
+        self, owner: _Comment, classes: set[str], href: str | None
+    ) -> None:
+        if not href or href.startswith("#"):
+            return
+        url = urljoin(_SITE, href)
+        if not url.startswith(("https://", "http://")):
+            return
+        if self._field() == "body":
+            owner.links.append(url)
+        elif "created" in classes or "permalink" in classes:
+            owner.permalink = url
 
     @override
     def handle_endtag(self, tag: str) -> None:
@@ -522,7 +547,7 @@ class _RedlibParser(HTMLParser):
             owner.body += "\n"
 
 
-def render_redlib(html: str) -> str:
+def render_redlib(html: str, *, sort: str = "default") -> str:
     """A Redlib thread or listing as compact text, or ``""`` if it is neither."""
     parser = _RedlibParser()
     parser.feed(html)
@@ -531,11 +556,11 @@ def render_redlib(html: str) -> str:
         return ""
     thread = next((post for post in posts if post.highlighted), None)
     if thread is not None:
-        return _render_thread(thread, comments)
+        return _render_thread(thread, comments, sort)
     return "\n\n".join(_render_listed(post) for post in posts)
 
 
-def _render_thread(post: _Post, comments: list[_Comment]) -> str:
+def _render_thread(post: _Post, comments: list[_Comment], sort: str) -> str:
     meta = [post.subreddit, post.author, post.created]
     if post.score:
         meta.append(f"{post.score} points")
@@ -543,11 +568,24 @@ def _render_thread(post: _Post, comments: list[_Comment]) -> str:
     if body := _block(post.body):
         lines += ["", body]
     if comments:
-        lines += ["", "Comments:"]
+        lines += [
+            "",
+            f"Comments: partial sample of {len(comments)} rendered, sort={sort}.",
+        ]
     for comment in comments:
         indent = "  " * comment.depth
         author = _flat(comment.author) + (" (OP)" if comment.op else "")
         head = f"{indent}[{comment.score}] {_joined([author, comment.created])}: "
+        meta_row = {
+            "id": comment.id,
+            "parent": comment.parent,
+            "permalink": comment.permalink or None,
+            "links": comment.links,
+            "author": author,
+            "score": comment.score,
+            "date": comment.created,
+        }
+        lines.append(indent + json.dumps(meta_row, ensure_ascii=False))
         lines.append(head + _block(comment.body).replace("\n", f"\n{indent}  "))
     return "\n".join(lines)
 
@@ -649,7 +687,7 @@ def render_feed(xml: str, *, thread: bool) -> str:
         lines = [f"# {post.title}", "", post.line()]
         if comments:
             lines += ["", "Comments (only some are in the feed):"]
-        lines += [comment.line() for comment in comments]
+        lines += [f"{comment.line()}\n{comment.link}" for comment in comments]
         return "\n".join(lines)
     return "\n\n".join(
         f"{entry.title}\n    {entry.link}\n    {_flat(entry.body)[:300]}"

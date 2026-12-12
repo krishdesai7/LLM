@@ -26,6 +26,8 @@ import json
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit
@@ -33,9 +35,9 @@ from urllib.parse import urlsplit
 from . import ledger, reddit, repair, web
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Generator, Iterable, Sequence
 
-    from .chat import Message
+    from .chat import Message, ToolCall
 
 __all__ = [
     "Tool",
@@ -200,6 +202,9 @@ class ToolBox:
         #: what the box did to keep the model on track, this turn
         self.events: Counter[str] = Counter()
 
+    def document(self, url: str) -> tuple[str, str]:
+        return self._pages.identity(url) if self._pages else ("", "")
+
     def child(self, *, exclude: Iterable[str] = ()) -> ToolBox:
         """A box for a sub-agent: shared failure/block memory, own turn counts."""
         skip = set(exclude)
@@ -293,6 +298,37 @@ class ToolBox:
             "what's left.]"
         )
 
+    def parallel(
+        self, calls: list[ToolCall], cancel: threading.Event
+    ) -> Generator[str]:
+        """Independent read batches only. Publish results in model request order."""
+        group = ThreadPoolExecutor(max_workers=4, thread_name_prefix="page")
+        try:
+            readers = [self.child() for _ in calls]
+            futures = [
+                group.submit(
+                    copy_context().run,
+                    box.call,
+                    call.name,
+                    call.arguments,
+                    separate=True,
+                )
+                for box, call in zip(readers, calls, strict=True)
+            ]
+            for box, future in zip(readers, futures, strict=True):
+                while not future.done() and not cancel.is_set():
+                    wait([future], timeout=0.1)
+                if cancel.is_set():
+                    yield "Error: read interrupted. Execution outcome unknown."
+                    continue
+                output = future.result()
+                self.events.update(box.events)
+                self.decision = box.decision
+                self._searches = 0
+                yield output
+        finally:
+            group.shutdown(wait=False, cancel_futures=True)
+
     def _count_search(self, name: str, output: str) -> str:
         """Track searches since the last read, nudging after a long run."""
         known = repair.canonical_name(name, self._tools)
@@ -327,6 +363,10 @@ class ToolBox:
             return f"Error: arguments were not valid JSON ({exc}).\n{tool.usage()}"
         if repaired:
             self.events["repaired"] += 1
+        if known == "inspect":
+            return _run(inspect_tool(ledger.Ledger.from_messages(history)), kwargs)[0]
+        if known == "web_search" and type(kwargs.get("count")) is int:
+            kwargs["count"] = min(10, max(1, kwargs["count"]))
         if tool.writes_notes:
             # A write must reflect earlier successful transitions, including
             # siblings in this batch. Its acknowledgment cannot be cached.
@@ -690,6 +730,30 @@ def find_in_page_tool(pages: web.Pages) -> Tool:
     )
 
 
+def inspect_tool(notes: ledger.Ledger | None = None) -> Tool:
+    def run(ref: str = "index", cursor: int = 0) -> str:
+        return (notes if notes is not None else ledger.Ledger()).inspect(
+            _require_str(ref, "ref"), cursor
+        )
+
+    return Tool(
+        "inspect",
+        "Recall an exact saved observation, work item or index. "
+        "Continue at the returned cursor.",
+        {
+            "type": "object",
+            "properties": {
+                "ref": {
+                    "type": "string",
+                    "description": "index, W item ID, or S snapshot ID",
+                },
+                "cursor": {"type": "integer", "minimum": 0},
+            },
+        },
+        run,
+    )
+
+
 def record_tool(notes: ledger.Ledger | None = None) -> Tool:
     """``record``, for research notes; :mod:`llm.ledger` rebuilds them from history."""
 
@@ -699,6 +763,7 @@ def record_tool(notes: ledger.Ledger | None = None) -> Tool:
         status: str | None = None,
         finding: str | None = None,
         source: str | None = None,
+        **details: str,
     ) -> str:
         args = {
             "item": item,
@@ -706,8 +771,11 @@ def record_tool(notes: ledger.Ledger | None = None) -> Tool:
             "status": status,
             "finding": finding,
             "source": source,
+            **details,
         }
         try:
+            if unknown := details.keys() - ledger.DETAILS:
+                raise ValueError(f"Unknown fields: {sorted(unknown)}")
             return (notes if notes is not None else ledger.Ledger()).apply(args)
         except ValueError as exc:
             raise ToolInputError(str(exc)) from exc
@@ -720,12 +788,19 @@ def record_tool(notes: ledger.Ledger | None = None) -> Tool:
             "need to cover when you "
             "identify it, then record what you find about it, where, and how "
             "far along it is. Your notes are shown back to you after every "
-            "tool result. Findings clip at 500 characters and older notes are "
+            "tool result. Update by W ID, reopen with todo, distinguish "
+            "names with qualifier. "
+            "Support and opposes take S IDs. Use exact quotes. Previews are "
             "shortened. Recording an item again updates it."
         ),
         parameters={
             "type": "object",
             "properties": {
+                **{key: {"type": "string"} for key in sorted(ledger.DETAILS)},
+                "evidence": {
+                    "type": "string",
+                    "enum": ["supported", "disputed", "insufficient", "superseded"],
+                },
                 "item": {
                     "type": "string",
                     "description": (
@@ -765,7 +840,13 @@ def web_toolbox() -> ToolBox:
     """
     pages = web.Pages()
     return ToolBox(
-        (WEB_SEARCH, fetch_url_tool(pages), find_in_page_tool(pages), record_tool()),
+        (
+            WEB_SEARCH,
+            fetch_url_tool(pages),
+            find_in_page_tool(pages),
+            record_tool(),
+            inspect_tool(),
+        ),
         pages=pages,
     )
 

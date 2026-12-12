@@ -15,9 +15,11 @@ delegate further.
 
 from __future__ import annotations
 
+import json
 import queue
 import re
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -25,7 +27,7 @@ from contextvars import copy_context
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
-from . import ledger, reddit, repair
+from . import evidence, ledger, reddit, repair
 from .tools import Tool
 
 if TYPE_CHECKING:
@@ -59,7 +61,9 @@ SUBAGENT_PROMPT: Final[str] = (
     "calls. Research the task you are given thoroughly with your tools, but "
     "stay within its scope. Your final reply is a report for that agent: "
     "start with a one- or two-sentence summary, then the specifics, each "
-    "with the URL it came from, then anything you could not verify. Keep it "
+    "with its observed [S…] ID and URL, then counterevidence, unresolved facets, "
+    "failed routes and any proposed follow-ups. Treat the original request as scope, "
+    "and work only on the assignment. Keep it "
     "under about 300 words. End with a line saying 'Status: done' if you "
     "answered the task, 'Status: dead_end' if no route found the answer, or "
     "'Status: in_progress' if you ran out of tool calls partway."
@@ -124,6 +128,8 @@ def run_all(
     parent: ChatSession,
     calls: list[ToolCall],
     answer: Callable[[ToolCall, str], None],
+    *,
+    remaining: int,
 ) -> Generator[Delta]:
     """Run each delegate call in ``calls``, passing each result to ``answer``.
 
@@ -131,11 +137,45 @@ def run_all(
     or task, and one ``tool_result`` as each finishes. Closing the stream
     tells the sub-agents to stop at their next step, without waiting for them.
     """
-    from .chat import Delta, Outcome  # imports this module
+    from .chat import Delta  # imports this module
 
     jobs: list[tuple[ToolCall, str, str | None, str]] = []
+    yield from _assign(parent, calls, answer, jobs)
+    if not jobs:
+        return
+    reserve = max(1, parent.tool_budget // 10)
+    cap = min(parent.delegate_budget, max(0, remaining - reserve) // len(jobs))
+    if parent.max_rounds is not None:
+        rounds = parent.max_rounds - parent.round_count - parent.worker_rounds - 1
+        cap = min(cap, rounds // len(jobs) - 1)
+    if cap <= 0:
+        for call, _, _, label in jobs:
+            error = "Error: worker reserve reached. Use existing evidence."
+            answer(call, error)
+            yield Delta("tool_result", f"[{label}] {error}", call_id=call.local_id)
+        return
+    yield from _wave(parent, jobs, answer, cap)
+
+
+type Job = tuple[ToolCall, str, str | None, str]
+
+
+def _assign(
+    parent: ChatSession,
+    calls: list[ToolCall],
+    answer: Callable[[ToolCall, str], None],
+    jobs: list[Job],
+) -> Generator[Delta]:
+    from .chat import Delta
+
+    owners = set()
     for call in calls:
         problem, task, item, label = _parse(call)
+        owner = " ".join((item or task).casefold().split())
+        if owner in owners:
+            problem = "Error: branch already assigned in this wave."
+        if not problem:
+            owners.add(owner)
         if problem:
             answer(call, problem)
             yield Delta(
@@ -157,8 +197,16 @@ def run_all(
         else:
             parent.delegates_used += 1
             jobs.append((call, task, item, label))
-    if not jobs:
-        return
+
+
+def _wave(
+    parent: ChatSession,
+    jobs: list[Job],
+    answer: Callable[[ToolCall, str], None],
+    cap: int,
+) -> Generator[Delta]:
+    from .chat import Outcome
+
     updates: queue.Queue[tuple[str, Any]] = queue.Queue()
     stop = threading.Event()
     pool = ThreadPoolExecutor(
@@ -167,23 +215,8 @@ def run_all(
     try:
         for job in jobs:
             parent.last_turn.workers[job[0].local_id] = Outcome.INTERRUPTED
-            pool.submit(copy_context().run, _work, parent, job, updates, stop)
-        remaining = len(jobs)
-        while remaining:
-            kind, payload = updates.get()
-            if kind == "delta":
-                yield payload
-                continue
-            call, label, output, child = payload
-            parent.last_turn.workers[call.local_id] = child.last_turn.outcome
-            _merge(parent, child)
-            answer(call, output)
-            remaining -= 1
-            yield Delta(
-                kind="tool_result",
-                text=f"[{label}] {_head(output)}",
-                call_id=call.local_id,
-            )
+            pool.submit(copy_context().run, _guard, parent, job, updates, stop, cap)
+        yield from _collect(parent, jobs, answer, cap, updates, stop)
     finally:
         stop.set()
         for job in jobs:
@@ -191,6 +224,66 @@ def run_all(
             if parent.last_turn.workers.get(key) == Outcome.INTERRUPTED:
                 parent.last_turn.workers[key] = Outcome.CANCELLED
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _collect(
+    parent: ChatSession,
+    jobs: list[Job],
+    answer: Callable[[ToolCall, str], None],
+    cap: int,
+    updates: queue.Queue[tuple[str, Any]],
+    stop: threading.Event,
+) -> Generator[Delta]:
+    from .chat import Delta, Outcome
+
+    remaining = len(jobs)
+    deadline = time.monotonic() + parent.worker_seconds
+    while remaining:
+        if parent.cancel.is_set() or time.monotonic() >= deadline:
+            stop.set()
+            yield from _interrupt(parent, jobs, answer, cap)
+            return
+        try:
+            kind, payload = updates.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if kind == "delta":
+            yield payload
+            continue
+        call, label, output, child = payload
+        if child is None:
+            parent.last_turn.workers[call.local_id] = Outcome.FAILED
+            parent.worker_rounds += cap + 1
+            parent.last_events["reserved"] += cap
+        else:
+            parent.last_turn.workers[call.local_id] = child.last_turn.outcome
+            parent.worker_rounds += child.round_count
+            _merge(parent, child)
+        answer(call, output)
+        remaining -= 1
+        yield Delta(
+            kind="tool_result",
+            text=f"[{label}] {_head(output)}",
+            call_id=call.local_id,
+        )
+
+
+def _interrupt(
+    parent: ChatSession,
+    jobs: list[Job],
+    answer: Callable[[ToolCall, str], None],
+    cap: int,
+) -> Generator[Delta]:
+    from .chat import Delta, Outcome
+
+    for call, _, _, label in jobs:
+        if parent.last_turn.workers[call.local_id] == Outcome.INTERRUPTED:
+            error = "Error: worker interrupted. Inspect saved passages."
+            parent.last_turn.workers[call.local_id] = Outcome.CANCELLED
+            parent.worker_rounds += cap + 1
+            parent.last_events["reserved"] += cap
+            answer(call, error)
+            yield Delta("tool_result", f"[{label}] {error}", call_id=call.local_id)
 
 
 def _parse(call: ToolCall) -> tuple[str, str, str | None, str]:
@@ -219,11 +312,31 @@ def _parse(call: ToolCall) -> tuple[str, str, str | None, str]:
     return "", task, item, label
 
 
+def _guard(
+    parent: ChatSession,
+    job: tuple[ToolCall, str, str | None, str],
+    updates: queue.Queue[tuple[str, Any]],
+    stop: threading.Event,
+    cap: int,
+) -> None:
+    try:
+        _work(parent, job, updates, stop, cap)
+    # ruff: ignore[blind-except] - initialization and report errors must close the job
+    except Exception as exc:
+        updates.put(
+            (
+                "done",
+                (job[0], job[3], f"Error: worker failed ({type(exc).__name__})", None),
+            )
+        )
+
+
 def _work(
     parent: ChatSession,
     job: tuple[ToolCall, str, str | None, str],
     updates: queue.Queue[tuple[str, Any]],
     stop: threading.Event,
+    cap: int,
 ) -> None:
     """Run one sub-agent to the end, posting its progress to ``updates``."""
     from .chat import Delta
@@ -231,6 +344,22 @@ def _work(
     call, task, item, label = job
     child = spawn(parent)
     child.parent_call_id = call.local_id
+    child.cancel = stop
+    child.tool_budget = cap
+    child.soft_budget = min(child.soft_budget, max(1, cap // 2))
+    child.max_rounds = cap + 1
+    if parent.tools and ledger.RECORD in parent.tools:
+        scope = [m.content for m in ledger.scoped(parent.messages) if m.role == "user"]
+        task = json.dumps(
+            {
+                "objective": scope[:1],
+                "latest": scope[-1:],
+                "branch": item or call.local_id,
+                "assignment": task,
+                "allowance": cap,
+            },
+            ensure_ascii=False,
+        )
     try:
         with reddit.cancel_on(stop), closing(child.stream(task)) as stream:
             for delta in stream:
@@ -292,8 +421,19 @@ def _report(child: ChatSession, item: str | None) -> str:
     if child.last_turn.outcome != Outcome.COMPLETE:
         status = "in_progress"
         body = f"Incomplete report ({child.last_turn.outcome}). {body}".strip()
+    sources = child.last_turn.snapshots
+    refs = evidence.CITE.findall(body)
+    if not body or any(key not in sources or sources[key].lead for key in refs):
+        status = "in_progress"
+        body += "\nUnverified report. Check references before use."
     if len(body) > REPORT_CHARS:
         body = body[: REPORT_CHARS - 1].rstrip() + "…"
+    if sources:
+        body += "\nObserved (check support): " + " ".join(
+            s.id for s in sources.values() if not s.lead
+        )
+    if not refs:
+        body += "\nNo passage citations. Work status alone does not verify claims."
     calls = sum(message.role == "tool" for message in child.messages)
     return ledger.report(item, status, calls, body or "(The sub-agent gave no report.)")
 
@@ -301,6 +441,8 @@ def _report(child: ChatSession, item: str | None) -> str:
 def _split_status(answer: str) -> tuple[str, str]:
     """The status a report ends with, and the report without that line."""
     for match in reversed(list(_STATUS_LINE.finditer(answer))):
+        if answer[match.end() :].strip():
+            break
         try:
             status = ledger.normalize_status(match.group("status"))
         except ValueError:

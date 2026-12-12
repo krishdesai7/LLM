@@ -638,3 +638,11 @@ def test_feed_rate_limit_wait_stops_immediately_when_cancelled(
     stop.set()
     with reddit.cancel_on(stop), pytest.raises(web.WebError, match="cancelled"):
         reddit.read(THREAD_URL)
+
+
+def test_discussion_metadata() -> None:
+    result = reddit.render_redlib(THREAD_HTML, sort="top")
+    assert '"id": "a2", "parent": "a1"' in result
+    assert "partial sample" in result
+    assert "sort=top" in result
+    assert "/comments/1kjzwrv/x/a1/" in result

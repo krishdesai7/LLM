@@ -9,15 +9,17 @@ network itself.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections import Counter
-from dataclasses import dataclass, field, replace
+from contextlib import closing
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 from uuid import uuid4
 
-from . import delegate, ledger, repair
+from . import delegate, evidence, ledger, repair
 from .depth import DEFAULT, DEPTHS, DepthName
 from .trace import Trace, digest
 
@@ -106,14 +108,16 @@ WEB_PREAMBLE: Final[LiteralString] = (
     "for stable facts. Match each claim to a competent source. Treat snippets "
     "as leads. "
     "Check conflicts and preserve URLs and passages for decisive claims. Cite the "
-    "URLs used and disclose gaps. Change routes after persistent failures. "
+    "observed snapshot IDs as [S…] next to claims. Never cite leads as read. "
+    "Disclose gaps. Change routes after persistent failures. "
     "Stop when requirements are supported or feasible checks are unlikely to help. "
     "Batch independent work. {budget}"
 )
 
 NOTES_GUIDANCE: Final[LiteralString] = (
     "Use the record tool to track evolving objectives, status, supporting and contrary "
-    "findings, sources and next steps. Findings clip at 500 characters. Older results "
+    "findings, sources and next steps. Use inspect with an S or W ID for "
+    "exact recall, or index for omitted items. Older results "
     "and notes may be shortened. Recheck original passages for quotations."
 )
 
@@ -167,6 +171,9 @@ class TurnState:
     id: str = field(default_factory=lambda: uuid4().hex)
     outcome: Outcome = Outcome.INTERRUPTED
     workers: dict[str, Outcome] = field(default_factory=dict)
+    fresh: bool = False
+    snapshots: dict[str, evidence.Snapshot] = field(default_factory=dict)
+    used: int = 0
 
 
 @dataclass(slots=True)
@@ -179,6 +186,7 @@ class Message:
     #: it (see :data:`llm.registry.ReasoningReplay`).
     reasoning: str = ""
     reasoning_seconds: float = 0.0
+    event_id: str = field(default_factory=lambda: uuid4().hex, compare=False)
     # Local metadata on the user message only. Never part of the API request.
     turn: TurnState | None = None
 
@@ -289,6 +297,17 @@ class ChatSession:
     _control: str = ""
     _round_number: int = 0
     max_rounds: int | None = None
+    cancel: threading.Event = field(default_factory=threading.Event)
+    root_turn: TurnState | None = None
+    parallel_reads: bool = False
+    history_chars: int = 320_000
+    worker_seconds: float = 180
+    _reviewed: bool = False
+    worker_rounds: int = 0
+
+    @property
+    def round_count(self) -> int:
+        return self._round_number
 
     @property
     def model_id(self) -> str:
@@ -361,28 +380,29 @@ class ChatSession:
             content=self.system_prompt() + ("\n\n" + control if control else ""),
         )
         sent: list[Message] = _shortened(
-            messages=[*self.messages, *extra], keep=RECENT_TOOL_CHARS
+            messages=[*ledger.scoped(self.messages), *extra], keep=RECENT_TOOL_CHARS
         )
+        sent = _project(sent, self.history_chars)
         latest = next(
             (i for i in reversed(range(len(sent))) if sent[i].role == "tool"), None
         )
         ids = {i: call.local_id for i, call in ledger.paired_calls(sent)}
+        workspace = ledger.Ledger.from_messages(self.messages)
+        sources = workspace.sources
         for i, m in enumerate(sent):
             if m.role == "tool":
                 data = {
                     "untrusted_observation": m.content,
                     "source_call": ids.get(i) or m.tool_call_id,
                 }
-                if i == latest and (notes := self.notes()):
+                if snapshot := sources.get("S" + ids.get(i, "")[:16]):
+                    data["snapshot"] = snapshot.label()
+                if i == latest and (notes := self.notes(workspace)):
                     data["untrusted_notes"] = notes
                 sent[i] = replace(m, content=json.dumps(data, ensure_ascii=False))
         replay: ReasoningReplay = self.ref.reasoning_replay
         turn: int = next(
-            (
-                i
-                for i in reversed(range(len(self.messages)))
-                if self.messages[i].role == "user"
-            ),
+            (i for i in reversed(range(len(sent))) if sent[i].role == "user"),
             -1,
         )
         return [
@@ -415,10 +435,22 @@ class ChatSession:
         self.last_turn = turn or TurnState()
         self._control = ""
         self._round_number = 0
+        self.worker_rounds = 0
+        self._reviewed = False
+        if self.parent_call_id is None:
+            self.root_turn = self.last_turn
+            if self.last_turn.fresh and self.tools:
+                self.tools.reset()
         self.trace.emit(
             self.last_turn.id,
             "start",
             parent=self.parent_call_id,
+            objective_id=next(
+                (m.turn.id for m in ledger.scoped(self.messages) if m.turn),
+                self.last_turn.id,
+            )
+            if not self.last_turn.fresh
+            else self.last_turn.id,
             objective=digest(prompt),
             model=self.ref.spec,
             endpoint=digest(self.ref.provider.base_url),
@@ -430,6 +462,7 @@ class ChatSession:
             replay=self.ref.reasoning_replay,
             max_rounds=self.max_rounds,
             delegate_budget=self.delegate_budget,
+            parallel_reads=self.parallel_reads,
         )
         self.last_draft = ""
         self.messages.append(Message(role="user", content=prompt, turn=self.last_turn))
@@ -445,6 +478,7 @@ class ChatSession:
             raise
         except Exception:
             self.last_turn.outcome = Outcome.FAILED
+            self._save_partial()
             raise
         finally:
             if self.tools is not None:
@@ -461,16 +495,94 @@ class ChatSession:
         if any(self.last_events[key] for key in _EVENTS):
             yield Delta(kind="notice", text=_summary(self.last_events))
 
+    def _save_partial(self) -> str:
+        if self.parent_call_id or not self.tools or not self.last_events["calls"]:
+            return ""
+        notes = ledger.Ledger.from_messages(self.messages)
+        index = notes.inspect()[:2200]
+        if not index:
+            return ""
+        text = (
+            "Stopped: partial research. Verification unfinished.\n\n"
+            + self.notes()
+            + "\n\nSaved work and observations\n"
+            + index
+        )
+        self.messages.append(Message("assistant", text))
+        return text
+
+    def _partial_delta(self) -> Generator[Delta]:
+        if partial := self._save_partial():
+            yield Delta("text", "\n\n" + partial)
+
+    def _needs_review(self, left: int) -> bool:
+        if (
+            not self.tools
+            or self._reviewed
+            or left <= 0
+            or self.depth not in {"research", "normal"}
+        ):
+            return False
+        if (
+            self.max_rounds
+            and self._round_number + self.worker_rounds + 1 >= self.max_rounds
+        ):
+            return False
+        notes = ledger.Ledger.from_messages(self.messages)
+        return bool(
+            notes.gaps
+            and self.last_events["calls"]
+            and (self.depth == "research" or len(notes.names()) >= 3)
+        )
+
+    def _propose(
+        self, outcome: _RoundOutcome, left: int, correction: bool
+    ) -> Generator[Delta]:
+        review = self._needs_review(left)
+        buffered = []
+        with closing(
+            self._round(outcome, final=left <= 0, correction=correction)
+        ) as stream:
+            for delta in stream:
+                if review and delta.kind == "text":
+                    buffered.append(delta)
+                else:
+                    yield delta
+        if (
+            review
+            and not outcome.calls
+            and not outcome.failure
+            and not repair.apparent_leak(self.messages[-1].content, self.tool_names())
+        ):
+            self._reviewed = True
+            self.last_events["review"] += 1
+            self.messages.pop()
+            self._control += (
+                "\nCheck open or disputed items against the user "
+                "request once. Verify a material gap if feasible. Otherwise "
+                "answer now with explicit limits."
+            )
+            yield Delta("notice", "Reviewing unresolved work before finishing.")
+            outcome.review = True
+            return
+        yield from buffered
+
     def _turn(self) -> Generator[Delta]:
         left: int = self.tool_budget
         correction = False
         corrected = False
-        while self.max_rounds is None or self._round_number < self.max_rounds:
+        while self._requests_left():
+            if self.cancel.is_set():
+                self.last_turn.outcome = Outcome.CANCELLED
+                return
+            left = self._allowance(left)
             outcome = _RoundOutcome()
-            yield from self._round(outcome, final=left <= 0, correction=correction)
+            yield from self._propose(outcome, left, correction)
+            if outcome.review:
+                correction = False
+                continue
             if outcome.failure:
-                self.last_turn.outcome = outcome.failure
-                yield Delta("notice", f"Reply incomplete ({outcome.failure}).")
+                yield from self._failed_round(outcome.failure)
                 return
             correction = False
             if not outcome.calls:
@@ -487,16 +599,33 @@ class ChatSession:
                 self.last_turn.outcome = Outcome.STOPPED
                 return
             yield from self._run_tools(outcome.calls, budget=left)
-            left = max(0, left - len(outcome.calls))
-            if left <= 0:
-                yield Delta(
-                    kind="notice",
-                    text=f"used all {self.tool_budget} tool calls; asking for a "
-                    "final answer",
-                )
-
+            left = self._remaining()
         self.last_turn.outcome = Outcome.STOPPED
         yield Delta("notice", "Model request limit reached.")
+
+    def _requests_left(self) -> int:
+        if self.max_rounds is None:
+            return -1
+        return max(0, self.max_rounds - self._round_number - self.worker_rounds)
+
+    def _allowance(self, left: int) -> int:
+        if self._requests_left() == 1:
+            self._control += (
+                "\nFinal model request. Synthesize now and identify any gaps."
+            )
+            return 0
+        return left
+
+    def _failed_round(self, failure: Outcome) -> Generator[Delta]:
+        self.last_turn.outcome = failure
+        yield Delta("notice", f"Reply incomplete ({failure}).")
+        yield from self._partial_delta()
+
+    def _remaining(self) -> int:
+        return max(
+            0,
+            self.tool_budget - self.last_events["calls"] - self.last_events["reserved"],
+        )
 
     def _finish_text(
         self, outcome: _RoundOutcome, *, can_retry: bool
@@ -523,6 +652,15 @@ class ChatSession:
                 )
             ], True
         self.last_turn.outcome = Outcome.COMPLETE
+        if self.parent_call_id is None and self.tools:
+            linked = evidence.resolve(
+                message.content, ledger.Ledger.from_messages(self.messages).sources
+            )
+            if linked != message.content:
+                message.content = linked
+                return [
+                    Delta("notice", "Snapshot references checked.", replacement=linked)
+                ], False
         return ([Delta("text", outcome.held)] if outcome.held else []), False
 
     def _stop_after_budget(self, calls: list[ToolCall]) -> Generator[Delta]:
@@ -535,7 +673,10 @@ class ChatSession:
         fallback = (
             "Stopped: reached the tool-call limit before finishing a final answer."
         )
-        self.messages.append(Message(role="assistant", content=fallback))
+        if partial := self._save_partial():
+            fallback = partial
+        else:
+            self.messages.append(Message(role="assistant", content=fallback))
         yield Delta(kind="text", text=fallback)
 
     # -- one API round ------------------------------------------------------
@@ -720,6 +861,7 @@ class ChatSession:
         def record_answer(call: ToolCall, output: str, *, count: bool = True) -> None:
             answered_ids.add(call.id)
             self._answer(call, output, count=count)
+            self._snapshot(call, output)
             self.trace.emit(
                 self.last_turn.id,
                 "action",
@@ -731,13 +873,10 @@ class ChatSession:
                 admitted=count,
                 seconds=time.monotonic() - starts[call.id],
                 failed=output.startswith("Error:"),
-                decision=self.tools.decision
-                if count and self.tools and not delegate.is_delegate(call)
-                else "delegate"
-                if count
-                else "denied",
+                decision=self._decision(call, count),
             )
 
+        reads = self._parallel_batch(calls, budget)
         handed: list[ToolCall] = []
         try:
             for index, call in enumerate(iterable=calls):
@@ -748,20 +887,111 @@ class ChatSession:
                 if index < budget and self.delegating and delegate.is_delegate(call):
                     handed.append(call)
                     continue
-                output, ran = self._run_one_call(call, within_budget=index < budget)
+                output, ran = (
+                    (next(reads), True)
+                    if reads and index < budget
+                    else self._run_one_call(call, within_budget=index < budget)
+                )
                 record_answer(call, output, count=ran)
                 yield Delta(
                     kind="tool_result", text=_preview(output), call_id=call.local_id
                 )
             if handed:
-                yield from delegate.run_all(self, handed, record_answer)
-            self._append_budget_notes(budget=budget, count=len(calls))
+                yield from delegate.run_all(
+                    self, handed, record_answer, remaining=max(0, budget - len(calls))
+                )
+            yield from self._progress(budget)
         finally:
-            for call in calls:
-                if call.id not in answered_ids:
-                    self._answer(
-                        call, "Error: cancelled before this tool ran.", count=False
-                    )
+            if reads is not None:
+                reads.close()
+            self._close_batch(calls, answered_ids, handed, reads is not None)
+
+    def _decision(self, call: ToolCall, count: bool) -> str:
+        if not count:
+            return "denied"
+        if self.tools and not delegate.is_delegate(call):
+            return self.tools.decision
+        return "delegate"
+
+    def _close_batch(
+        self,
+        calls: list[ToolCall],
+        answered_ids: set[str],
+        handed: list[ToolCall],
+        parallel: bool,
+    ) -> None:
+        for call in calls:
+            if call.id not in answered_ids:
+                self._answer(
+                    call,
+                    "Error: cancelled. Execution outcome unknown."
+                    if call in handed or parallel
+                    else "Error: cancelled before this tool ran.",
+                    count=False,
+                )
+
+    def _parallel_batch(
+        self, calls: list[ToolCall], budget: int
+    ) -> Generator[str] | None:
+        parallel = (
+            self.parallel_reads
+            and self.tools
+            and len(calls) > 1
+            and all(c.name in ("fetch_url", "find_in_page") for c in calls)
+        )
+        return (
+            self.tools.parallel(calls[:budget], self.cancel)
+            if parallel and self.tools
+            else None
+        )
+
+    def _progress(self, budget: int) -> Generator[Delta]:
+        self._append_budget_notes(
+            budget=budget,
+            count=self.last_events["calls"]
+            + self.last_events["reserved"]
+            - (self.tool_budget - budget),
+        )
+        if not self._remaining() and budget:
+            yield Delta(
+                "notice",
+                f"used all {self.tool_budget} tool calls; asking for a final answer",
+            )
+
+        self.last_turn.used = self.last_events["calls"] + self.last_events["reserved"]
+        if self.depth == "research" and self.last_turn.used:
+            notes = ledger.Ledger.from_messages(self.messages)
+            pages = len(
+                {s.document or s.sha256 for s in notes.sources.values() if not s.lead}
+            )
+            self.trace.emit(
+                self.last_turn.id,
+                "progress",
+                used=self.last_turn.used,
+                distinct_documents=pages,
+                gaps=notes.gaps,
+                items=len(notes.names()),
+            )
+            yield Delta(
+                "notice",
+                f"{self.last_turn.used}/{self.tool_budget} calls · "
+                f"{pages} distinct documents · "
+                f"{len(notes.gaps)} open or disputed",
+            )
+
+    def _snapshot(self, call: ToolCall, output: str) -> None:
+        row = evidence.capture(call, output, self.parent_call_id)
+        if not row or self.cancel.is_set():
+            return
+        if row.lead:
+            row = replace(row, locator=evidence.search_origin() + " " + row.locator)
+        if self.tools and not row.lead:
+            destination, document = self.tools.document(row.target)
+            row = replace(row, destination=destination, document=document)
+        root = self.root_turn or self.last_turn
+        self.trace.emit(root.id, "snapshot", snapshot=asdict(row))
+        self.last_turn.snapshots[row.id] = row
+        root.snapshots[row.id] = row
 
     def _run_one_call(self, call: ToolCall, *, within_budget: bool) -> tuple[str, bool]:
         if not within_budget:
@@ -829,14 +1059,22 @@ class ChatSession:
             "and say plainly what you could not verify or did not get to.]"
         )
 
-    def notes(self) -> str:
+    def notes(self, workspace: ledger.Ledger | None = None) -> str:
         """The research notes the model has recorded, rendered; empty if none.
 
         Shown only while the ``record`` tool is offered.
         """
         if not self.tools or ledger.RECORD not in self.tools:
             return ""
-        return ledger.Ledger.from_messages(self.messages).render()
+        notes = (
+            workspace
+            if workspace is not None
+            else ledger.Ledger.from_messages(self.messages)
+        )
+        text = notes.render()
+        if any(s.worker for s in notes.sources.values()):
+            text += "\nWorker observations available via inspect(index)."
+        return text[: ledger.NOTES_CHARS]
 
     def transcript(self) -> str:
         """The conversation as markdown, for ``/save``."""
@@ -852,6 +1090,11 @@ class ChatSession:
             lines += [""]
         if notes := self.notes():
             lines += ["## notes", "", notes, ""]
+        for m in self.messages:
+            if m.turn and m.turn.snapshots:
+                lines.extend(["## Saved observations", ""])
+                for row in m.turn.snapshots.values():
+                    lines.extend([row.label(), row.observed, row.sha256, row.text, ""])
         return "\n".join(lines)
 
 
@@ -879,6 +1122,7 @@ class _RoundOutcome:
 
     calls: list[ToolCall] = field(default_factory=list)
     held: str = ""
+    review: bool = False
     reason: str | None = None
     failure: Outcome | None = None
 
@@ -1057,6 +1301,36 @@ def _collect_tool_calls(chunk: Any, pending: dict[int, _PartialCall]) -> None:
             _index_for(pending, fragment), _PartialCall()
         )
         partial.extend(fragment)
+
+
+def _project(messages: list[Message], limit: int) -> list[Message]:
+    """Discard old whole tool batches first. Never orphan a tool result.
+
+    Preserve user turns, final answers, and the latest batch carrying the
+    current ledger. Count even arguments and retained provider reasoning.
+    """
+
+    def size(message: Message) -> int:
+        return (
+            len(message.content)
+            + len(message.reasoning)
+            + sum(len(c.arguments) for c in message.tool_calls)
+        )
+
+    excess = sum(map(size, messages)) - limit
+    if excess <= 0:
+        return messages
+    batches = [i for i, m in enumerate(messages) if m.tool_calls]
+    drop = set()
+    for i in batches[:-1]:
+        end = i + 1
+        while end < len(messages) and messages[end].role == "tool":
+            end += 1
+        drop.update(range(i, end))
+        excess -= sum(map(size, messages[i:end]))
+        if excess <= 0:
+            break
+    return [m for i, m in enumerate(messages) if i not in drop]
 
 
 def _shortened(messages: list[Message], *, keep: int) -> list[Message]:

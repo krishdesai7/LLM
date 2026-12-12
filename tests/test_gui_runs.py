@@ -341,24 +341,19 @@ def test_deleting_the_chat_mid_run_still_ends_with_done(
 def test_cancel_at_a_tool_call_leaves_the_chat_usable(
     chat_id: str, store: ChatStore
 ) -> None:
-    """Stop lands right after the model asked for a tool, before it ran."""
+    """A pre-dispatch stop spends no request and leaves a usable chat."""
     session = _session(
         FakeClient([tool_call_chunks("web_search", "{}")]), tools=_echo_box()
     )
     run = ChatRun(chat_id, session, store, "hi", owner="page-1")
-    run.cancel()  # observed at the first delta, which is the tool_call
+    run.cancel()
     run.start()
     events = _collect(run)
     assert events[-1]["type"] == "done"
     assert events[-1]["cancelled"] is True
 
-    assert [m.role for m in session.messages] == ["user", "assistant", "tool"]
-    assert session.messages[-1].tool_call_id == "call_1"
-    assert [m.role for m in store.load(chat_id).messages] == [
-        "user",
-        "assistant",
-        "tool",
-    ]
+    assert [m.role for m in session.messages] == ["user"]
+    assert [m.role for m in store.load(chat_id).messages] == ["user"]
 
     follow_up = FakeClient([default_round()])
     session.client = follow_up
@@ -367,7 +362,7 @@ def test_cancel_at_a_tool_call_leaves_the_chat_usable(
     sent = follow_up.completions.calls[0]["messages"]
     asked = [c["id"] for m in sent if m.get("tool_calls") for c in m["tool_calls"]]
     answered = [m["tool_call_id"] for m in sent if m["role"] == "tool"]
-    assert asked == answered == ["call_1"]
+    assert asked == answered == []
 
 
 def test_a_failing_store_still_ends_the_run_with_done(

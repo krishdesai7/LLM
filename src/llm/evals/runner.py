@@ -254,6 +254,7 @@ def run_task(
     depth: depths.DepthName = depths.DEFAULT,
     budget: int | None = None,
     delegates: bool = True,
+    parallel_reads: bool = False,
     review: Literal["current", "neutral", "hard"] = "current",
     effort: str | None = None,
     max_tokens: int | None = None,
@@ -268,6 +269,7 @@ def run_task(
     trace: list[dict[str, Any]] = []
     session.trace = Trace(trace.append)
     session.review = review
+    session.parallel_reads = parallel_reads
     session.max_rounds = max_rounds
     if effort:
         session.params["reasoning_effort"] = effort

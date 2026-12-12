@@ -298,8 +298,9 @@ def test_stopped_worker_does_not_disqualify_root(tmp_path: Path) -> None:
         client,
         mode="offline",
         cassettes=tmp_path,
-        budget=1,
+        budget=3,
     )
+    assert run.calls <= 3
     assert run.answered
     assert run.answer == "Final."
     assert run.outcome == "complete"
@@ -322,3 +323,106 @@ def test_child_activity_has_distinct_ids_and_parent() -> None:
         parent.call_id,
     ]
     assert list(session.last_turn.workers) == [parent.call_id]
+
+
+def test_nonterminal_status_is_not_a_disposition() -> None:
+    session = _session(_one_delegation(_report("Status: done\nI couldn't verify it.")))
+    session.send("go")
+    assert "[status: in_progress]" in _tool_results(session)["d0"]
+
+
+def test_silent_worker_has_deadline() -> None:
+    release = threading.Event()
+
+    def child(_task: str, _round: int) -> list[Any]:
+        release.wait(timeout=3)
+        return [text_chunk("late")]
+
+    session = _session(_one_delegation(child), worker_seconds=0.05)
+    try:
+        assert session.send("go") == "Final."
+        assert list(session.last_turn.workers.values()) == ["cancelled"]
+        assert session.last_events["reserved"] > 0
+    finally:
+        release.set()
+
+
+def test_worker_evidence_survives_failure(monkeypatch: Any) -> None:
+    from llm import web
+
+    monkeypatch.setattr(web, "read", lambda _url: "dated source v1")
+
+    def child(_task: str, round_no: int) -> list[Any]:
+        if round_no == 0:
+            return tool_call_chunks("fetch_url", '{"url":"https://a.example"}')
+        raise RuntimeError("lost stream")
+
+    session = _session(_one_delegation(child), tools=web_toolbox())
+    session.send("limit the comparison to 2025")
+    notes = Ledger.from_messages(session.messages)
+    key = next(iter(notes.sources))
+    assert "dated source v1" in notes.inspect(key)
+    assert list(session.last_turn.workers.values()) == ["failed"]
+
+
+def test_matched_read_schedules(monkeypatch: Any) -> None:
+    """Scripted E5. Identical two-document obligation and global ceilings."""
+    from llm import web
+
+    def fetch(name: str, index: int = 0) -> list[Any]:
+        return tool_call_chunks(
+            "fetch_url",
+            json.dumps({"url": f"https://{name}.example"}),
+            call_id=name,
+            index=index,
+        )
+
+    def child(task: str, round_no: int) -> list[Any]:
+        if round_no == 0:
+            return fetch(json.loads(task)["branch"])
+        return [text_chunk("Checked.\nStatus: done")]
+
+    lock = threading.Lock()
+    for mode in ("serial", "parallel", "worker"):
+        active = peak = 0
+
+        def read(url: str) -> str:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(active, peak)
+            time.sleep(0.04)
+            with lock:
+                active -= 1
+            return f"observed {url}"
+
+        monkeypatch.setattr(web, "read", read)
+        calls = (
+            _delegations(("read A", "a"), ("read B", "b"))
+            if mode == "worker"
+            else fetch("a") + fetch("b", 1)
+        )
+        router = Router([calls, [text_chunk("Final.")]], child)
+        session = _session(
+            router,
+            tools=web_toolbox(),
+            parallel_reads=mode == "parallel",
+            tool_budget=7,
+            max_rounds=6,
+        )
+        start = time.monotonic()
+        assert session.send("two sources") == "Final."
+        duration = time.monotonic() - start
+        requests = len(router.parent_requests) + len(router.child_requests)
+        assert {row.text for row in session.last_turn.snapshots.values()} == {
+            "observed https://a.example",
+            "observed https://b.example",
+        }
+        assert requests == (6 if mode == "worker" else 2)
+        assert session.last_events["calls"] == (4 if mode == "worker" else 2)
+        assert peak == (1 if mode == "serial" else 2)
+        import sys
+
+        sys.stdout.write(
+            f"{mode} {duration * 1000:.1f} ms {requests} requests peak {peak}\n"
+        )

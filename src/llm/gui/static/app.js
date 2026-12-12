@@ -361,6 +361,19 @@ class Turn {
     this.closeAnswer();
     this.running = false;
     this.updateWork();
+    const saved = Object.values(terminal?.snapshots || {});
+    if (saved.length) {
+      const panel = el("details", "evidence");
+      panel.append(el("summary", "", `Saved observations · ${saved.length} · ${terminal.used} tool calls`));
+      for (const row of saved) {
+        const item = el("details");
+        const kind = row.tool === "web_search" ? "lead only" : "passage";
+        item.append(el("summary", "", `${row.id} · ${kind} · ${row.target}`));
+        item.append(el("div", "body", [row.observed, row.destination, row.locator, row.text].join("\n")));
+        panel.append(item);
+      }
+      this.root.append(panel);
+    }
     const outcome = terminal?.outcome;
     if (outcome && outcome !== "complete") {
       const labels = {
@@ -370,6 +383,19 @@ class Turn {
         refused: "Model refused", empty: "Empty response", invalid: "Invalid response",
       };
       this.root.append(el("div", "outcome error", `${labels[outcome] || outcome} · Reply incomplete`));
+      if (saved.length) {
+        const resume = el("button", "chip", "Prepare follow-up");
+        resume.type = "button";
+        resume.title = "Continue the active objective in a new turn with a new budget";
+        resume.addEventListener("click", () => {
+          if (els.prompt.value.trim()) return els.prompt.focus();
+          $("fresh").checked = false;
+          els.prompt.value = "Continue the current objective. Inspect saved observations and unresolved work before repeating any requests. Reconcile conflicts and identify remaining gaps.";
+          autosize();
+          els.prompt.focus();
+        });
+        this.root.append(resume);
+      }
     }
   }
 
@@ -409,6 +435,7 @@ function renderMessages(messages) {
     if (message.role === "user") {
       finishTurn();
       terminal = message.turn;
+      if (terminal?.fresh) els.column.append(el("div", "notice", "New objective"));
       els.column.append(el("div", "user", message.content));
       turn = null;
     } else if (message.role === "assistant") {
@@ -537,6 +564,7 @@ async function openChat(id) {
     return refreshChats();
   }
   if (state.openToken !== token) return;
+  if ($("fresh")) $("fresh").checked = false;
   state.chat = { id: chat.id, settings: chat.settings, running: chat.running };
   state.draft = { ...state.draft, model: chat.settings.model };
   updateHeader();
@@ -614,10 +642,11 @@ async function sendPrompt(prompt) {
   const turn = new Turn(els.column);
   state.turn = turn;
   els.box.scrollTop = els.box.scrollHeight;
-  await follow(`/api/chats/${encodeURIComponent(state.chat.id)}/reply`, { prompt, owner: OWNER }, {
+  await follow(`/api/chats/${encodeURIComponent(state.chat.id)}/reply`, { prompt, owner: OWNER, fresh: Boolean($("fresh")?.checked) }, {
     // The text stays in the box until the server has it, so a refusal loses nothing.
     accepted() {
       if (els.prompt.value.trim() === prompt) els.prompt.value = "";
+      if ($("fresh")) $("fresh").checked = false;
       autosize();
     },
     rejected(error) {

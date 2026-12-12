@@ -29,7 +29,13 @@ def test_schema_is_openai_shaped() -> None:
 
 
 def test_default_toolbox_offers_search_and_fetch() -> None:
-    assert web_toolbox().names == ["web_search", "fetch_url", "find_in_page", "record"]
+    assert web_toolbox().names == [
+        "web_search",
+        "fetch_url",
+        "find_in_page",
+        "record",
+        "inspect",
+    ]
 
 
 def test_arguments_are_parsed_from_json() -> None:
@@ -85,7 +91,14 @@ def test_an_empty_toolbox_is_falsy() -> None:
 def test_a_box_can_be_extended_with_your_own_tools() -> None:
     clock = Tool("now", "the time", {"type": "object", "properties": {}}, lambda: "12")
     box = ToolBox([*web_toolbox().tools, clock])
-    assert box.names == ["web_search", "fetch_url", "find_in_page", "record", "now"]
+    assert box.names == [
+        "web_search",
+        "fetch_url",
+        "find_in_page",
+        "record",
+        "inspect",
+        "now",
+    ]
     assert box.call("now", "{}") == "12"
 
 
@@ -630,7 +643,7 @@ def test_child_exclude_drops_named_tools() -> None:
     box = web_toolbox()
     child = box.child(exclude=("record",))
     assert "record" not in child
-    assert child.names == ["web_search", "fetch_url", "find_in_page"]
+    assert child.names == ["web_search", "fetch_url", "find_in_page", "inspect"]
 
 
 def test_bad_views_are_isolated_before_acquisition(

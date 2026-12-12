@@ -11,6 +11,7 @@ one env var each, first ready backend wins, overridable with
 from __future__ import annotations
 
 import atexit
+import hashlib
 import ipaddress
 import json
 import operator
@@ -26,7 +27,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING, Any, Literal, Protocol, override
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, override
 from urllib.parse import parse_qs, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
@@ -240,7 +241,7 @@ class Result:
 
     def render(self, index: int) -> str:
         head = f"[{index}] {self.title}\n    {self.url}"
-        return f"{head}\n    {self.snippet}" if self.snippet else head
+        return f"{head}\n    {self.snippet[:500]}" if self.snippet else head
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +402,16 @@ def _extract_response(url: str, response: httpx.Response) -> str:
     return _require_readable(url, text)
 
 
+# ruff: ignore[subclass-builtin] - preserve the public str and JSON serialization contract
+class Document(str):
+    destination: str
+
+    def __new__(cls, text: str, destination: str) -> Self:
+        doc = super().__new__(cls, text)
+        doc.destination = destination
+        return doc
+
+
 def live_read(url: str) -> str:
     """:func:`read`, always from the network."""
     from . import reddit
@@ -416,7 +427,7 @@ def live_read(url: str) -> str:
     except httpx.TransportError as exc:
         detail = str(exc) or type(exc).__name__
         raise FetchError("unreachable", url, detail=detail) from exc
-    return _extract_response(url, response)
+    return Document(_extract_response(url, response), str(response.url))
 
 
 # -- a page a part at a time ----------------------------------------------------
@@ -447,6 +458,17 @@ class Pages:
         self._active: dict[str, Future[str]] = {}
         self._failures: dict[str, _Failure] = {}
         self._limited: dict[str, float] = {}
+
+    def identity(self, url: str) -> tuple[str, str]:
+        with self._lock:
+            cached = self._texts.get(normalize_url(url))
+        if cached is None:
+            return "", ""
+        text = cached[1]
+        return (
+            text.destination if isinstance(text, Document) else url,
+            hashlib.sha256(text.encode()).hexdigest(),
+        )
 
     def has(self, url: str) -> bool:
         """True when ``url`` is already in the cache and has not expired."""
@@ -1241,13 +1263,14 @@ class _DuckDuckGoParser(HTMLParser):
             self._title = []
         elif tag == "td" and "result-snippet" in classes:
             self._in_snippet = True
-            self._snippets.append("")
+            # Each link owns a slot even when its snippet is absent.
 
     @override
     def handle_endtag(self, tag: str) -> None:
         if tag == "a" and self._in_link:
             self._in_link = False
             self._links.append((_collapse("".join(self._title)), self._href))
+            self._snippets.append("")
         elif tag == "td" and self._in_snippet:
             self._in_snippet = False
 

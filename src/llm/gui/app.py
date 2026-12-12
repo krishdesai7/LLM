@@ -56,6 +56,7 @@ class SettingsBody:
 class ReplyBody:
     prompt: str
     owner: str
+    fresh: bool = False
 
 
 @dataclass
@@ -336,7 +337,13 @@ def reply(
         prepare = (lambda: hub.meter.switch(account, chat_id)) if account else None
         try:
             run = hub.runs.start(
-                chat_id, session, hub.store, prompt, data.owner, prepare=prepare
+                chat_id,
+                session,
+                hub.store,
+                prompt,
+                data.owner,
+                prepare=prepare,
+                fresh=data.fresh,
             )
         except RunBusyError:
             raise HTTPException(

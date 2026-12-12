@@ -26,6 +26,7 @@ from typing import Any
 
 from ..chat import Message, Outcome, ToolCall, TurnState
 from ..depth import DEFAULT, DepthName, parse
+from ..evidence import Snapshot
 
 __all__ = [
     "ChatNotFoundError",
@@ -132,6 +133,7 @@ class ChatStore:
                 "turn_id": turn.id,
                 "outcome": turn.outcome,
                 "workers": turn.workers,
+                "used": turn.used,
             },
         )
 
@@ -302,8 +304,10 @@ def _settings_to_dict(settings: Settings) -> dict[str, Any]:
 def _message_to_dict(message: Message) -> dict[str, Any]:
     return {
         "type": "message",
+        "event_id": message.event_id,
         "role": message.role,
         "turn_id": message.turn.id if message.turn else None,
+        "fresh": bool(message.turn and message.turn.fresh),
         "content": message.content,
         "tool_calls": [
             {
@@ -373,7 +377,9 @@ def _message_from_dict(record: dict[str, Any]) -> Message:
     turn_id = _text(record.get("turn_id"))
     return Message(
         role=role,
-        turn=TurnState(turn_id) if turn_id and role == "user" else None,
+        turn=TurnState(turn_id, fresh=record.get("fresh") is True)
+        if turn_id and role == "user"
+        else None,
         content=_text(record.get("content")),
         tool_calls=[_tool_call_from_dict(call) for call in calls],
         tool_call_id=None if call_id is None else _text(call_id),
@@ -466,10 +472,28 @@ class _Body:
     messages: list[Message] = field(default_factory=list)
     spent: float = 0.0
     current: TurnState | None = None
+    seen: set[str] = field(default_factory=set)
 
     def safe_take(self, record: dict[str, Any]) -> None:
+        key = record.get("event_id") if record.get("type") == "message" else None
+        if isinstance(key, str) and key in self.seen:
+            return
         with suppress(ValueError, KeyError, TypeError):
             self.take(record)
+            if isinstance(key, str) and key:
+                self.seen.add(key)
+                self.messages[-1].event_id = key
+
+    def _trace(self, record: dict[str, Any], current: TurnState) -> None:
+        if record.get("run") != current.id:
+            return
+        if record.get("event") == "snapshot" and isinstance(
+            record.get("snapshot"), dict
+        ):
+            snapshot = Snapshot.load(record["snapshot"])
+            current.snapshots.setdefault(snapshot.id, snapshot)
+        if record.get("event") == "action" and record.get("admitted"):
+            current.used += 1
 
     def take(self, record: dict[str, Any]) -> None:
         """Fold in one record; raises on a damaged one, changing nothing."""
@@ -481,6 +505,8 @@ class _Body:
             self.messages.append(message)
             if message.role == "user":
                 self.current = message.turn
+        elif kind == "trace" and self.current:
+            self._trace(record, self.current)
         elif (
             kind == "turn_end" and self.current and record["turn_id"] == self.current.id
         ):
@@ -489,6 +515,8 @@ class _Body:
                 parsed = {key: Outcome(value) for key, value in workers.items()}
                 self.current.outcome = Outcome(record["outcome"])
                 self.current.workers = parsed
+                if type(record.get("used")) is int:
+                    self.current.used = record["used"]
                 self.current = None
         elif kind == "spent":
             self.spent += _number(record["amount"], 0.0)
@@ -498,32 +526,53 @@ def _without_dangling_tool_calls(messages: list[Message]) -> list[Message]:
     """Drop incomplete tool calls while keeping any partial assistant output.
 
     The API rejects a ``tool_calls`` message without a reply to each call, which
-    is what a stop or crash mid-tool-run leaves behind. Complete tool runs are
-    kept; incomplete ones drop their unfulfilled ``tool_calls`` (keeping any
-    partial text or reasoning) and drop partial tool results.
+    is what a stop or crash mid-tool-run leaves behind. Keep completed siblings.
     """
     kept: list[Message] = []
     index = 0
+    current = None
     while index < len(messages):
         message = messages[index]
         index += 1
+        if message.role == "user":
+            current = message.turn
         if not message.tool_calls:
-            kept.append(message)
+            if message.role != "tool":
+                kept.append(message)
             continue
         results: list[Message] = []
         while index < len(messages) and messages[index].role == "tool":
             results.append(messages[index])
             index += 1
-        answered = {result.tool_call_id for result in results}
-        requested = {call.id for call in message.tool_calls}
-        if (
-            requested == answered
-            and "" not in requested
-            and len(requested) == len(message.tool_calls) == len(results)
-        ):
-            kept.extend([message, *results])
-        elif message.content or message.reasoning:
-            kept.append(replace(message, tool_calls=[]))
+        kept.extend(_recover(message, results, tracked=current is not None))
+    return kept
+
+
+def _recover(
+    message: Message, results: list[Message], *, tracked: bool
+) -> list[Message]:
+    kept: list[Message] = []
+    answered = {result.tool_call_id for result in results}
+    requested = {call.id for call in message.tool_calls}
+    if (
+        (tracked or results)
+        and answered <= requested
+        and "" not in requested
+        and len(requested) == len(message.tool_calls)
+        and len(answered) == len(results)
+    ):
+        kept.extend([message, *results])
+        kept.extend(
+            Message(
+                "tool",
+                "Error: interrupted, outcome unknown. Inspect before retry.",
+                tool_call_id=call.id,
+            )
+            for call in message.tool_calls
+            if call.id not in answered
+        )
+    elif message.content or message.reasoning:
+        kept.append(replace(message, tool_calls=[]))
     return kept
 
 

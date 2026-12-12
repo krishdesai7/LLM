@@ -770,6 +770,24 @@ details.think summary::before {
 details.think[open] summary::before {
 	content: "▾";
 }
+.evidence {
+	margin: 0.85rem 0;
+	font-size: var(--fs-16);
+	color: var(--muted);
+	overflow-wrap: anywhere;
+}
+.evidence summary {
+	cursor: pointer;
+	padding: 0.3rem 0;
+}
+.evidence details {
+	margin-left: 1rem;
+}
+.evidence .body {
+	max-height: 26rem;
+	overflow: auto;
+}
+.evidence .body,
 details.think .body {
 	margin: 0.4rem 0 0 0.3rem;
 	padding: 0.1rem 0 0.1rem 0.9rem;
