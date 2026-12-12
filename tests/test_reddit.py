@@ -276,6 +276,57 @@ def test_instance_errors_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
         web.fetch("https://www.reddit.com/r/x/comments/zzz/")
 
 
+REFUSED_PAGE = """<main><div id="error">
+    <h1>Reddit refused this <span>request&nbsp;<a class="error_help" href="#">
+    <svg><path d="M2 3h6"/></svg></a></span></h1>
+    <pre class="error_url">https://www.reddit.com/r/x/comments/zzz.json</pre>
+    <p class="error_links"><a href="https://www.redditstatus.com/">Reddit status</a></p>
+</div></main>"""
+UPSTREAM_PAGE = """<div id="error">
+\t<h1>Failed to parse page JSON data: expected value at line 1 column 1</h1>
+\t<h3><a href="https://www.redditstatus.com/">Reddit Status</a></h3>
+</div>"""
+
+
+def _refusing(
+    *, probe_loads: bool, page: str = REFUSED_PAGE
+) -> Callable[[Request], Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/r/popular" and probe_loads:
+            return httpx.Response(200, html=THREAD_HTML)
+        return httpx.Response(404, html=page)
+
+    return handler
+
+
+def test_a_bad_link_is_reported_with_redlibs_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
+    _serve(monkeypatch, _refusing(probe_loads=True))
+    with pytest.raises(web.WebError) as caught:
+        web.fetch(THREAD_URL)
+    message = str(caught.value)
+    assert "Reddit refused this request." in message
+    assert "link is probably wrong" in message
+    assert reddit.GIVE_UP not in message
+
+
+@pytest.mark.parametrize("page", [REFUSED_PAGE, UPSTREAM_PAGE])
+def test_a_redlib_cut_off_from_reddit_says_to_stop(
+    monkeypatch: pytest.MonkeyPatch, page: str
+) -> None:
+    monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
+    _serve(monkeypatch, _refusing(probe_loads=False, page=page))
+    with pytest.raises(web.WebError) as caught:
+        web.fetch(THREAD_URL)
+    message = str(caught.value)
+    assert "No other Reddit page loads" in message
+    assert reddit.GIVE_UP in message
+    reason = "Reddit refused" if page is REFUSED_PAGE else "Failed to parse page JSON"
+    assert reason in message
+
+
 def test_an_unreachable_instance_falls_back_to_the_feed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -380,6 +431,7 @@ def test_a_failed_redlib_and_a_rate_limited_feed_say_both(
     assert "exited on startup" in message
     assert "rate-limited" in message
     assert reddit.REDDIT_URL_VAR not in message  # it is already set
+    assert reddit.GIVE_UP in message
 
 
 def _feed_or_refused(request: httpx.Request) -> httpx.Response:

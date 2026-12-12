@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import re
 import shutil
 
 # ruff: ignore[suspicious-subprocess-import] - only to start a local Redlib
@@ -36,6 +37,7 @@ import httpx
 from . import web
 
 __all__ = [
+    "GIVE_UP",
     "REDDIT_URL_VAR",
     "RedlibStatus",
     "check",
@@ -60,6 +62,23 @@ _LOCAL_HOSTS = {"127.0.0.1": "127.0.0.1", "localhost": "127.0.0.1", "::1": "[::1
 #: The Redlib this session started, if any; stopped when the session exits.
 _launched: list[subprocess.Popen[bytes]] = []
 _start_lock = threading.Lock()
+#: A page Redlib can always load while Reddit is answering it, to tell "this
+#: link is bad" from "Redlib can't reach Reddit at all".
+_PROBE_PATH = "/r/popular"
+#: Redlib's error page: the message, then (in Nachtalb's fork) sometimes a detail.
+_ERROR_PAGE = re.compile(
+    r'<div id="error">\s*<h1>(.*?)</h1>(?:\s*<p class="error_detail">(.*?)</p>)?',
+    re.DOTALL,
+)
+#: Said to the model when Reddit is out of reach, because hunting for another
+#: way in (public Redlib instances, archives, guessed URLs) never works in a
+#: chat and only burns time.
+GIVE_UP = (
+    "Reddit can't be read for the rest of this conversation. Don't try to reach "
+    "it another way (other Reddit URLs, public Redlib instances, archives or "
+    "caches). In your reply, tell the user that Reddit couldn't be read and "
+    "quote this error, along with anything you already found elsewhere."
+)
 #: Private clock so tests can skip waits without patching `time.sleep` globally.
 _sleep = time.sleep
 
@@ -256,10 +275,40 @@ def _via_redlib(base: str, path: str) -> str:
         headers={"User-Agent": web.USER_AGENT},
     ) as client:
         response = client.get(f"{base}{path}")
-    if response.is_error:
-        msg = f"Redlib could not load {path} (HTTP {response.status_code})"
-        raise web.WebError(msg)
+        if response.is_error:
+            raise web.WebError(_redlib_failure(client, base, path, response))
     return render_redlib(response.text) or web.html_to_text(response.text)
+
+
+def _redlib_failure(
+    client: httpx.Client, base: str, path: str, response: httpx.Response
+) -> str:
+    """Why Redlib could not load ``path``, and whether to go on trying.
+
+    Redlib answers 404 for every failure, and Reddit refuses a mistyped thread
+    the same way it refuses Redlib, so a second, known-good page decides which.
+    """
+    reason = _error_text(response.text) or f"HTTP {response.status_code}"
+    failed = f"Redlib could not load {path}: {reason}."
+    try:
+        reachable = client.get(f"{base}{_PROBE_PATH}").is_success
+    except httpx.TransportError:
+        reachable = False
+    if reachable:
+        return (
+            f"{failed} Other Reddit pages load, so this link is probably wrong "
+            "or the post was removed; search for the thread's current URL."
+        )
+    return f"{failed} No other Reddit page loads either. {GIVE_UP}"
+
+
+def _error_text(html: str) -> str:
+    """The message on a Redlib error page, or "" if this isn't one."""
+    match = _ERROR_PAGE.search(html)
+    if match is None:
+        return ""
+    parts = (web.html_to_text(part) for part in match.groups() if part)
+    return " ".join(" ".join(parts).split())
 
 
 @dataclass(slots=True)
@@ -498,7 +547,7 @@ def _via_feed(path: str, *, redlib_problem: str | None = None) -> str:
         return render_feed(response.text, thread="/comments/" in route)
     limited = "Reddit's feed is rate-limited (about one page a minute)"
     if redlib_problem is not None:
-        msg = f"{redlib_problem}; the fallback, {limited}."
+        msg = f"{redlib_problem}; the fallback, {limited}. {GIVE_UP}"
     else:
         msg = (
             f"{limited}. Set {REDDIT_URL_VAR} to a Redlib instance to read Reddit "

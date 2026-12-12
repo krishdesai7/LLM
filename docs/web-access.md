@@ -83,7 +83,24 @@ Redlib gets automatic startup when `LLM_REDDIT_URL` meets all of these condition
 
 The first Reddit link of a session then starts Redlib (it's given up to 10 s to come up, `REDLIB_START_WAIT`), and it's stopped when the session ends. If Redlib is already running, say from another session or from a service you've set up, that instance is used instead.
 
-Redlib reads Reddit by presenting itself as Reddit's official app, which is against Reddit's terms. No account is involved, but expect it to break occasionally when Reddit changes something. The README covers [how to tell and how to fix it](../README.md#reddit).
+Redlib reads Reddit by presenting itself as Reddit's own apps, which is against Reddit's terms. No account is involved, but expect it to break when Reddit changes something. The README covers [how to tell and how to rebuild it](../README.md#reddit).
+
+### What the model is told
+
+Redlib answers HTTP 404 for every failure, and Reddit refuses a mistyped thread ID with the same "Reddit refused this request" it gives a blocked Redlib. So when a page fails, `_redlib_failure` in `src/llm/reddit.py` passes on the message from Redlib's error page and loads `/r/popular` (`_PROBE_PATH`) as a check:
+
+- If that loads, the link is probably wrong, and the model is told to search for the thread's current URL.
+- If it doesn't, Reddit is out of reach. The model gets `GIVE_UP`: stop trying (no other Reddit URLs, public Redlib instances, archives or caches) and tell the user Reddit couldn't be read. The same goes when Redlib won't start and the feed is rate-limited. Before this, models spent a dozen tool calls hunting for public Redlib instances, which are nearly all blocked too.
+
+### When Redlib breaks
+
+Look for the error on Redlib's own page first: run it by hand (see the README) and open a subreddit. Then check the issues of whichever Redlib you run. Record each breakage here, newest first.
+
+**December 2026: upstream dead, Nachtalb's fork works.** Upstream Redlib 0.36 and 0.40 (0.40 is the latest crates.io release, October 2026) got `403 Forbidden` from Reddit on every request, shown as "Failed to parse page JSON data: expected value at line 1 column 1". Upstream's tracking issue is [redlib-org/redlib#446](https://github.com/redlib-org/redlib/issues/446). [Nachtalb/redlib](https://github.com/Nachtalb/redlib) switched to Reddit's GraphQL API, the one its mobile apps use, and gives its TLS handshake a browser's fingerprint with BoringSSL. Built from git (`dev-e3deb34`, release 2026.1210.1) it read r/LocalLLaMA threads in full. The issue thread says the fork is to be merged upstream eventually, and that Reddit plans to require login for its API by about March 2027, which may end anonymous Redlib altogether. The fork takes the same `--address` and `--port` flags, so nothing here had to change. Notes from the switch:
+
+- Redlib joins `--address` and `--port` as `address:port`, so an IPv6 loopback has to be passed as `[::1]`. Bare `::1` made Redlib exit on startup. `_LOCAL_HOSTS` now adds the brackets.
+- A Redlib that dies on startup has its last line of output passed on (`_last_words`), so the reason reaches the model and the user.
+- `cargo install redlib --locked` printed warnings about yanked crates (`serde 1.0.229`, `pin-project-lite 0.2.17`). They come from Redlib's lockfile and are harmless.
 
 ## Thinking models
 

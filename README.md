@@ -209,25 +209,25 @@ uv run llm fetch https://… --find vegetarian    # what find_in_page returns
 
 ### Reddit
 
-Reddit blocks scripted requests. Without setup, Reddit links fall back to RSS feeds, which allow about one page a minute and carry only some comments. For full comment threads, point `LLM_REDDIT_URL` at a self-hosted [Redlib](https://github.com/redlib-org/redlib).
+Reddit blocks scripted requests. Without setup, Reddit links fall back to RSS feeds, which allow about one page a minute and carry only some comments. For full comment threads, point `LLM_REDDIT_URL` at a self-hosted Redlib.
 
-The crates.io release of Redlib is stale and gets 403s, so build it from `main`. The build needs `cmake` (for example, `uv tool install cmake`):
+Upstream [Redlib](https://github.com/redlib-org/redlib) can't read Reddit as of December 2026, release and `main` alike. Use [Nachtalb's fork](https://github.com/Nachtalb/redlib), which uses Reddit's newer API. The build needs `cmake` (for example, `uv tool install cmake`):
 
 ```shell
-cargo install --git https://github.com/redlib-org/redlib --locked
-export LLM_REDDIT_URL=http://127.0.0.1:8089
+cargo install --git https://github.com/Nachtalb/redlib --locked
+export LLM_REDDIT_URL=http://127.0.0.1:8089    # or http://[::1]:8089
 ```
 
 You don't need to start Redlib yourself. If `LLM_REDDIT_URL` is a loopback address with a port and `redlib` is on your `PATH`, the first Reddit link of a session starts it, and it's stopped when the session ends. An instance that's already running at that address is used instead. `llm web` shows which route is active.
 
-Redlib works by presenting itself as Reddit's official app, which is against Reddit's terms. No account is involved, but it breaks occasionally when Reddit changes something. You'll know it has broken when Reddit links come back with "Redlib could not load …" errors, or keep arriving with the "Redlib … is unreachable" note (meaning it failed to start). `main` usually has a fix within a few days, so rebuild from it:
+Redlib works by presenting itself as Reddit's own apps, which is against Reddit's terms. No account is involved, but it breaks when Reddit changes something. You'll know it has broken when Reddit links come back with "Redlib could not load … No other Reddit page loads either", or keep arriving with the "Redlib … is unreachable" note (meaning it failed to start). To check by hand, run `redlib --address '[::1]' --port 8089` and open `http://[::1]:8089/r/popular`. Rebuilding usually fixes it within a few days:
 
 ```shell
-cargo install --git https://github.com/redlib-org/redlib --locked --force
+cargo install --git https://github.com/Nachtalb/redlib --locked --force
 pkill redlib    # stop any old copy; the next session starts the new one
 ```
 
-If that doesn't help yet, check the [Redlib issues](https://github.com/redlib-org/redlib/issues). Until it's fixed, Reddit links fall back to the feeds automatically.
+If that doesn't help, [docs/web-access.md](docs/web-access.md#when-redlib-breaks) records what worked the previous times. Until it's fixed, the model is told to report that Reddit can't be read instead of hunting for another way in.
 
 ## Chat GUI
 

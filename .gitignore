@@ -14,3 +14,6 @@ wheels/
 # Licensed webfonts for the chat GUI: kept local, never published. Restore with
 # the krish-frontend-style skill's scripts/font_faces.py --copy-to src/llm/gui/static/fonts
 src/llm/gui/static/fonts/
+
+# Logs
+*.log
