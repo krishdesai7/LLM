@@ -25,9 +25,11 @@
 [dependency-groups]
   dev = [
     "complexipy>=9.0.0",
+    "playwright>=1.65.3",
     "pyrefly>=1.5.2",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
+    "selenium>=4.54.0",
     "ty>=1.1",
 ]
 
@@ -56,6 +58,8 @@
 
 [tool.pytest]
   cache_dir = ".cache/pytest"
+  addopts   = ["-m", "not safari"]
+  markers   = ["safari: smoke tests against real macOS Safari via safaridriver"]
 
 
 [tool.ruff]

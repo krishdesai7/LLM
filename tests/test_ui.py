@@ -79,3 +79,65 @@ def test_select_fallback_keeps_use_shortcuts_false(
     assert ui._select("Pick", [], searchable=True) == "picked"
     assert len(calls) == 2
     assert calls[1]["use_shortcuts"] is False
+
+
+def test_pick_model_handles_empty_ready_alias_custom_back_and_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty = Registry(
+        providers={"p": Provider("p", "MISSING_ENV_XYZ", "https://p.test/v1")},
+        aliases={},
+    )
+    monkeypatch.delenv("MISSING_ENV_XYZ", raising=False)
+    assert ui.pick_model(empty) is None
+
+    monkeypatch.setenv("P_KEY", "k")
+    p = Provider("p", "P_KEY", "https://p.test/v1", "Provider P")
+    reg = Registry(providers={"p": p}, aliases={"fast": "p/fast-1"})
+    monkeypatch.setattr(catalog, "list_models", lambda *_a, **_kw: ["m1"])
+
+    source_picks = iter(["p/fast-1", ui._CUSTOM, p, p, None])
+    provider_picks = iter([ui._BACK, None])
+    monkeypatch.setattr(ui, "_pick_source", lambda _r: next(source_picks))
+    monkeypatch.setattr(ui, "_select", lambda *_a, **_kw: next(provider_picks))
+    monkeypatch.setattr(ui.questionary, "text", lambda *_a, **_kw: _Answer("  custom/x  "))
+
+    assert ui.pick_model(reg) == "p/fast-1"
+    assert ui.pick_model(reg) == "custom/x"
+    assert ui.pick_model(reg) is None
+
+
+def test_search_status_and_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rich.console import Console
+
+    monkeypatch.setenv("TAVILY_API_KEY", "tv-key")
+    monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_SEARCH_BACKEND", "tavily")
+    assert ui.search_status() == "searching via Tavily"
+
+    monkeypatch.setenv("LLM_SEARCH_BACKEND", "brave")
+    assert ui.search_status() == "Brave Search selected but not configured"
+
+    monkeypatch.setenv("LLM_SEARCH_BACKEND", "nonexistent")
+    assert "nonexistent" in ui.search_status()
+
+    monkeypatch.setenv("LLM_SEARCH_BACKEND", "tavily")
+    console = Console(width=120, record=True)
+    console.print(ui.search_table())
+    search_rendered = console.export_text()
+    assert "←active" in search_rendered
+    assert "TAVILY_API_KEY" in search_rendered
+    assert "duckduckgo" in search_rendered
+
+    p_ready = Provider("alpha", "ALPHA_KEY", "https://alpha.test/v1")
+    p_missing = Provider("beta", "BETA_KEY", "https://beta.test/v1")
+    monkeypatch.setenv("ALPHA_KEY", "ok")
+    monkeypatch.delenv("BETA_KEY", raising=False)
+    reg = Registry(providers={"beta": p_missing, "alpha": p_ready}, aliases={})
+
+    table_console = Console(width=120, record=True)
+    table_console.print(ui.providers_table(reg))
+    prov_rendered = table_console.export_text()
+    assert prov_rendered.index("alpha") < prov_rendered.index("beta")
+    assert "✓" in prov_rendered
+    assert "—" in prov_rendered
