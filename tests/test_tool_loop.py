@@ -388,7 +388,8 @@ def test_leaked_marker_text_is_withheld_live_when_recovered(
     chunks = [
         text_chunk("Checking.\n<|tool"),
         text_chunk(
-            '_call_begin|>functions.web_search:0<|tool_call_argument_begin|>{"query": "leaked"}<|tool_call_end|>'
+            "_call_begin|>functions.web_search:0"
+            '<|tool_call_argument_begin|>{"query": "leaked"}<|tool_call_end|>'
         ),
     ]
     session = make_session(

@@ -198,7 +198,7 @@ def test_explicit_missing_llm_config_env_raises(
 def test_alias_cycle_raises_explicit_error(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text('[aliases]\na = "b"\nb = "a"\n', encoding="utf-8")
-    with pytest.raises(UnknownModelError, match="alias cycle.*a -> b -> a"):
+    with pytest.raises(UnknownModelError, match=r"alias cycle.*a -> b -> a"):
         Registry.load(path).resolve("a")
 
 
@@ -210,8 +210,14 @@ def test_alias_cycle_raises_explicit_error(tmp_path: Path) -> None:
         'providers = "not-a-table"\n',
         "[aliases]\na = 123\n",
         '[providers."bad/name"]\nenv_var = "K"\nbase_url = "https://x.test"\n',
-        '[providers.custom]\nenv_var = "K"\nbase_url = "https://x.test"\nheaders = "bad"\n',
-        '[providers.custom]\nenv_var = "K"\nbase_url = "https://x.test"\n[providers.custom.reasoning_replay]\nm = "bogus"\n',
+        (
+            '[providers.custom]\nenv_var = "K"\nbase_url = "https://x.test"\n'
+            'headers = "bad"\n'
+        ),
+        (
+            '[providers.custom]\nenv_var = "K"\nbase_url = "https://x.test"\n'
+            '[providers.custom.reasoning_replay]\nm = "bogus"\n'
+        ),
     ],
 )
 def test_invalid_config_shapes_raise_llm_error(tmp_path: Path, toml_text: str) -> None:

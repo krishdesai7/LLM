@@ -161,7 +161,10 @@ class Ledger:
             if (n := sum(entry.status == status for entry in entries))
         ]
         noun = "item" if len(entries) == 1 else "items"
-        header = f"[Your research notes, from your record calls: {len(entries)} {noun} ({', '.join(counts)})."
+        header = (
+            f"[Your research notes, from your record calls: {len(entries)} "
+            f"{noun} ({', '.join(counts)})."
+        )
         still = [e.name for e in entries if e.status in {"todo", "in_progress"}]
         footer = f"Still to do: {', '.join(still)}." if still else ""
         body = _compact_body(entries, header=header, footer=footer)
@@ -186,9 +189,7 @@ def report(item: str | None, status: str, calls: int, body: str) -> str:
     return f"Sub-agent report{about} [status: {status}] ({calls} {noun}):\n\n{body}"
 
 
-def _validate_args(
-    args: Mapping[str, Any],
-) -> tuple[list[str], str, str | None, str, str]:
+def _items_arg(args: Mapping[str, Any]) -> list[str]:
     raw_names = args.get("items") or []
     if isinstance(raw_names, str):
         raw_names = [raw_names]
@@ -197,24 +198,26 @@ def _validate_args(
     ):
         msg = "items must be a list of names"
         raise ValueError(msg)
-    raw_item = args.get("item")
-    if raw_item is not None and not isinstance(raw_item, str):
-        msg = "item must be a name"
+    return [" ".join(name.split()) for name in raw_names if name.strip()]
+
+
+def _text_arg(args: Mapping[str, Any], key: str, label: str) -> str:
+    raw = args.get(key)
+    if raw is not None and not isinstance(raw, str):
+        msg = f"{key} must be {label}"
         raise ValueError(msg)
-    item = " ".join((raw_item or "").split())
+    return raw or ""
+
+
+def _validate_args(
+    args: Mapping[str, Any],
+) -> tuple[list[str], str, str | None, str, str]:
+    names = _items_arg(args)
+    item = " ".join(_text_arg(args, "item", "a name").split())
     raw_status = args.get("status")
     status = _status(raw_status) if raw_status is not None else None
-    raw_finding = args.get("finding")
-    if raw_finding is not None and not isinstance(raw_finding, str):
-        msg = "finding must be text"
-        raise ValueError(msg)
-    raw_source = args.get("source")
-    if raw_source is not None and not isinstance(raw_source, str):
-        msg = "source must be text"
-        raise ValueError(msg)
-    finding = " ".join((raw_finding or "").split())
-    source = (raw_source or "").strip()
-    names = [" ".join(name.split()) for name in raw_names if name.strip()]
+    finding = " ".join(_text_arg(args, "finding", "text").split())
+    source = _text_arg(args, "source", "text").strip()
     if not item and not names:
         msg = "give an item to record (or items, to add several at once)"
         raise ValueError(msg)
@@ -302,6 +305,7 @@ def normalize_status(value: Any) -> str:
 def _status(value: Any) -> str:
     if not isinstance(value, str):
         msg = f"status must be one of {', '.join(STATUSES)}, not {value!r}"
+        # ruff: ignore[type-check-without-type-error] - callers handle bad args as ValueError
         raise ValueError(msg)
     plain = value.strip().lower().replace(" ", "_").replace("-", "_")
     status = _ALIASES.get(plain, plain)

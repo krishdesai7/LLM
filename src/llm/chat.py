@@ -398,12 +398,14 @@ class ChatSession:
             yield from self._round(outcome, final=left <= 0, extra=correction)
             correction = []
             if not outcome.calls:
-                correction, corrected = yield from self._resolve_no_calls(
+                deltas, correction, corrected = self._resolve_no_calls(
                     outcome, left, corrected
                 )
+                yield from deltas
                 if correction:
                     continue
-                return
+                if not outcome.calls:
+                    return
             if left <= 0:
                 yield from self._stop_after_budget(outcome.calls)
                 return
@@ -418,7 +420,7 @@ class ChatSession:
 
     def _resolve_no_calls(
         self, outcome: _RoundOutcome, left: int, corrected: bool
-    ) -> Generator[Delta, None, tuple[list[Message], bool]]:
+    ) -> tuple[list[Delta], list[Message], bool]:
         can_recover = (
             left > 0
             and bool(self.tools)
@@ -428,27 +430,27 @@ class ChatSession:
         if can_recover and self._recover(into=outcome.calls):
             count = len(outcome.calls)
             self.last_events["recovered"] += count
-            yield Delta(
-                kind="notice",
-                text=f"recovered {count} tool call{'s' if count > 1 else ''} "
-                "written as text",
+            notice = (
+                f"recovered {count} tool call{'s' if count > 1 else ''} written as text"
             )
-            return [], corrected
+            return [Delta(kind="notice", text=notice)], [], corrected
         if (
             can_recover
             and not corrected
             and repair.looks_like_call(self.messages[-1].content, self.tool_names())
         ):
             self.last_events["corrected"] += 1
-            yield Delta(
-                kind="notice",
-                text="the reply wrote a tool call as text that couldn't be "
-                "read; asking again",
+            notice = (
+                "the reply wrote a tool call as text that couldn't be read; "
+                "asking again"
             )
-            return [self.messages.pop(), Message(role="user", content=CORRECTION)], True
-        if outcome.held:
-            yield Delta(kind="text", text=outcome.held)
-        return [], corrected
+            return (
+                [Delta(kind="notice", text=notice)],
+                [self.messages.pop(), Message(role="user", content=CORRECTION)],
+                True,
+            )
+        deltas = [Delta(kind="text", text=outcome.held)] if outcome.held else []
+        return deltas, [], corrected
 
     def _stop_after_budget(self, calls: list[ToolCall]) -> Generator[Delta]:
         yield from self._run_tools(calls, budget=0)
@@ -554,7 +556,7 @@ class ChatSession:
             else []
         )
         outcome.calls.extend(calls)
-        if calls or body or thought:
+        if completed or body or thought:
             self.messages.append(
                 Message(
                     role="assistant",

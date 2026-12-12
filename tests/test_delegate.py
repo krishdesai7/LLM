@@ -264,17 +264,22 @@ def test_a_research_sub_agent_has_its_own_limits_and_no_depth_line(
 
 
 def test_refused_and_bad_delegate_deltas_carry_label_prefix() -> None:
-    router = FakeRouter(
-        parent=[
-            [
-                *tool_call_chunks("delegate", '{"task": ""}', call_id="bad"),
-                *_call("delegate", {"task": "first", "item": "Alpha"}, "d0"),
-                *_call("delegate", {"task": "second", "item": "Beta"}, "d1"),
-            ],
-            [text_chunk("done")],
-        ],
-        children=[_report("Found alpha.")],
-    )
+    first_round = [
+        *tool_call_chunks("delegate", '{"task": ""}', call_id="bad", index=0),
+        *tool_call_chunks(
+            "delegate",
+            json.dumps({"task": "first", "item": "Alpha"}),
+            call_id="d0",
+            index=1,
+        ),
+        *tool_call_chunks(
+            "delegate",
+            json.dumps({"task": "second", "item": "Beta"}),
+            call_id="d1",
+            index=2,
+        ),
+    ]
+    router = Router([first_round, [text_chunk("done")]], _report("Found alpha."))
     session = _session(router, max_delegates=1)
     result_deltas = [d.text for d in session.stream("go") if d.kind == "tool_result"]
     assert any(t.startswith("[delegate] Error:") for t in result_deltas)

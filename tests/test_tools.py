@@ -589,7 +589,7 @@ def test_concurrent_identical_calls_share_one_execution() -> None:
     t2.join(timeout=2)
     assert runs == 1
     assert len(results) == 2
-    assert any("hit:ramen" == r for r in results)
+    assert any(r == "hit:ramen" for r in results)
     assert any("same call as #1" in r and "hit:ramen" in r for r in results)
 
 

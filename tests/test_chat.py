@@ -453,7 +453,7 @@ def test_payload_without_leading_user_replays_turn_reasoning() -> None:
         client=make_fake_client(),
         messages=[Message("assistant", "prior", reasoning="thought")],
     )
-    sent = session.payload()
+    sent: list[Any] = list(session.payload())
     assert sent[1]["reasoning_content"] == "thought"
 
 

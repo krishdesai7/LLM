@@ -109,7 +109,7 @@ def _example(name: str, kind: str | None) -> Any:
         case "array":
             return ["example"]
         case "object":
-            return {}
+            return dict[str, Any]()
     if "url" in name:
         return "https://example.com/page"
     return "search terms" if "query" in name else "text"
@@ -313,8 +313,10 @@ class ToolBox:
         numbers = ", ".join(f"#{n}" for n in blocks)
         return (
             earlier,
-            f"Error: not run. {host} blocked calls {numbers}, so it will "
-            "block this one too. Get this information from a different site.",
+            (
+                f"Error: not run. {host} blocked calls {numbers}, so it will "
+                "block this one too. Get this information from a different site."
+            ),
         )
 
     def _claim_slot(

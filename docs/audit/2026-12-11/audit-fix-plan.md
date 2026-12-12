@@ -42,7 +42,7 @@ Establish a green check baseline before touching application behavior.
 
 ## Phase 3: Core Engine, Concurrency & Tools (`chat.py`, `delegate.py`, `tools.py`, `repair.py`, `ledger.py`, `registry.py`)
 
-- [ ] **Make** `ChatSession` **stream interruptions safe and budget/usage tracking accurate (**`chat.py`**,** `delegate.py`**)**
+- [x] **Make** `ChatSession` **stream interruptions safe and budget/usage tracking accurate (**`chat.py`**,** `delegate.py`**)**
     - Prevent [round](file:///Users/krish/Developer/LLM/src/llm/chat.py#L462-L477) from appending empty assistant messages or partial/incomplete `tool_calls`, and ensure early stream exit during `_run_tools` answers or rolls back unrun calls inside `ChatSession` itself (so CLI/library sessions aren't corrupted on `Ctrl-C`).
     - Wrap `yield from self._turn()` in `try...finally:` in [stream](file:///Users/krish/Developer/LLM/src/llm/chat.py#L353-L355) so `last_events` always merges `self.tools.events`.
     - When `tool_choice="none"` on the final round is ignored by a model ([chat.py](file:///Users/krish/Developer/LLM/src/llm/chat.py#L392-L398)), ensure the turn still ends with an assistant message (or explicit fallback answer/notice) rather than leaving `role: "tool"` last.
@@ -50,16 +50,16 @@ Establish a green check baseline before touching application behavior.
     - Handle `stream_options={"include_usage": True}` (or safer per-round usage tracking without double-counting repeated chunk usage), handle `fragment.index is None` in [collect_tool_calls](file:///Users/krish/Developer/LLM/src/llm/chat.py#L636-L638), default `turn` to `-1` in [payload](file:///Users/krish/Developer/LLM/src/llm/chat.py#L313-L320), and address live-streamed leaked call text.
     - Stop offering `record` to sub-agents ([ToolBox.child](file:///Users/krish/Developer/LLM/src/llm/tools.py#L172-L175) / sub-agent prompt) so sub-agents don't waste tool budget on discarded notes.
     - Clean up [label](file:///Users/krish/Developer/LLM/src/llm/delegate.py#L284-L287) duplicate parse and add `[label]` prefix to refused/errored `tool_result` deltas in [delegate.py](file:///Users/krish/Developer/LLM/src/llm/delegate.py#L141-L148).
-- [ ] **Fix** `ToolBox` **deduplication, caching, concurrency & validation (**`tools.py`**)**
+- [x] **Fix** `ToolBox` **deduplication, caching, concurrency & validation (**`tools.py`**)**
     - Normalize call keys using `inspect.signature(tool.run)` bound with defaults, shared `web.normalize_url`, and recursive `list`/`dict` normalization.
     - Bypass `HOST_BLOCK_LIMIT` when `fetch_url(offset=...)` or `find_in_page` targets a URL already in `Pages`; count Reddit `GIVE_UP` blocks across `reddit.com`/`redd.it` hosts.
     - Prevent concurrent sub-agents from duplicating/overwriting identical uncached calls in [dispatch](file:///Users/krish/Developer/LLM/src/llm/tools.py#L271-L296) (per-key in-flight coordination).
     - Validate integer/string types cleanly with `ToolInputError` in built-in tools (rejecting `bool` for `int`); stop `record` from resetting `_searches` streak; fix `Tool.usage()` `_example()` for `array`/`object`.
-- [ ] **Fix** `repair.py` **edge cases**
+- [x] **Fix** `repair.py` **edge cases**
     - Replace greedy `.*` in `_trailing`'s `spelled` regex; verify JSON-serializability after `ast.literal_eval`; support fenced double-encoded strings and repaired bare trailing JSON; normalize hyphens symmetrically in `canonical_name`.
-- [ ] **Fix** `ledger.py` **edge cases**
+- [x] **Fix** `ledger.py` **edge cases**
     - Reject non-string finding/source and empty `status=""`; fix `"added 0 to do"` for existing items and blank `"  -  (source)"` formatting; bound total size in `render(compact=True)`; avoid taking only a short heading line in `_from_report`.
-- [ ] **Improve** `registry.py` **config &** `.env` **handling**
+- [x] **Improve** `registry.py` **config &** `.env` **handling**
     - Keep not reading `.env` (managed by `mise`) and remove `(or in .env)` from `MissingAPIKeyError` in [registry.py](file:///Users/krish/Developer/LLM/src/llm/registry.py#L99-L100).
     - Add strict pure-Python TOML validation (check string/table types cleanly raising `LLMError`, error on missing explicit `$LLM_CONFIG`, detect alias cycles with explicit `LLMError`, and support `[providers.<name>.reasoning_replay]` in `config.toml`).
 
