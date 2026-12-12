@@ -138,14 +138,22 @@ def run_all(
         problem, task, item, label = _parse(call)
         if problem:
             answer(call, problem)
-            yield Delta(kind="tool_result", text=f"[{label}] {_head(problem)}")
+            yield Delta(
+                kind="tool_result",
+                text=f"[{label}] {_head(problem)}",
+                call_id=call.local_id,
+            )
         elif parent.delegates_used >= parent.max_delegates:
             refused = (
                 f"Error: not run. This turn has used all {parent.max_delegates} "
                 "of its sub-agents; do the rest yourself."
             )
             answer(call, refused)
-            yield Delta(kind="tool_result", text=f"[{label}] {_head(refused)}")
+            yield Delta(
+                kind="tool_result",
+                text=f"[{label}] {_head(refused)}",
+                call_id=call.local_id,
+            )
         else:
             parent.delegates_used += 1
             jobs.append((call, task, item, label))
@@ -171,7 +179,11 @@ def run_all(
             _merge(parent, child)
             answer(call, output)
             remaining -= 1
-            yield Delta(kind="tool_result", text=f"[{label}] {_head(output)}")
+            yield Delta(
+                kind="tool_result",
+                text=f"[{label}] {_head(output)}",
+                call_id=call.local_id,
+            )
     finally:
         stop.set()
         for job in jobs:
@@ -224,10 +236,20 @@ def _work(
                 if stop.is_set():
                     return
                 # The sub-agent's own tally is merged into the parent's instead.
-                if delta.kind == "tool_call" or (
+                if delta.kind in ("tool_call", "tool_result") or (
                     delta.kind == "notice" and not delta.text.startswith("harness:")
                 ):
-                    updates.put(("delta", Delta(delta.kind, f"[{label}] {delta.text}")))
+                    updates.put(
+                        (
+                            "delta",
+                            Delta(
+                                delta.kind,
+                                f"[{label}] {delta.text}",
+                                call_id=delta.call_id,
+                                parent_call_id=call.local_id,
+                            ),
+                        )
+                    )
     # ruff: ignore[blind-except] - a sub-agent must always report back
     except Exception as exc:
         output = f"Error: the sub-agent failed: {type(exc).__name__}: {exc}"

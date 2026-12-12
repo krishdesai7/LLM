@@ -164,6 +164,12 @@ class ChatRun:
                         "type": delta.kind,
                         "text": delta.text,
                     }
+                    if delta.call_id:
+                        event["call_id"] = delta.call_id
+                        event["parent_call_id"] = delta.parent_call_id
+                        event["run_id"] = self.turn.id
+                    if delta.replacement is not None:
+                        event["replacement"] = delta.replacement
                     if delta.kind in ("reasoning", "text", "tool_call", "error"):
                         event["at"] = round(time.monotonic() - started_at, 3)
                     self._emit(event)

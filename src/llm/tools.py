@@ -32,7 +32,9 @@ from urllib.parse import urlsplit
 from . import ledger, reddit, repair, web
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
+
+    from .chat import Message
 
 __all__ = [
     "Tool",
@@ -68,6 +70,7 @@ class Tool:
     description: str
     parameters: dict[str, Any]
     run: Callable[..., str]
+    writes_notes: bool = False
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -224,7 +227,9 @@ class ToolBox:
         self._searches = 0
         self.events.clear()
 
-    def call(self, name: str, arguments: str) -> str:
+    def call(
+        self, name: str, arguments: str, *, history: Sequence[Message] = ()
+    ) -> str:
         """Run a requested tool. Never raises: failures come back as text."""
         memory = self._memory
         with memory.lock:
@@ -232,7 +237,7 @@ class ToolBox:
             number = memory.count
         refused = self.events["refused"]
         try:
-            output = self._dispatch(name, arguments, number)
+            output = self._dispatch(name, arguments, number, history)
         except ToolInputError as exc:
             output = f"Error: {exc}."
         # ruff: ignore[blind-except] - contain failures during dispatch too
@@ -277,7 +282,9 @@ class ToolBox:
             "from what you have found and say what you couldn't find.]"
         )
 
-    def _dispatch(self, name: str, arguments: str, number: int) -> str:
+    def _dispatch(
+        self, name: str, arguments: str, number: int, history: Sequence[Message]
+    ) -> str:
         known = repair.canonical_name(name, self._tools)
         if known is None:
             return self._unknown(name)
@@ -292,6 +299,10 @@ class ToolBox:
             return f"Error: arguments were not valid JSON ({exc}).\n{tool.usage()}"
         if repaired:
             self.events["repaired"] += 1
+        if tool.writes_notes:
+            # A write must reflect earlier successful transitions, including
+            # siblings in this batch. Its acknowledgment cannot be cached.
+            return _run(record_tool(ledger.Ledger.from_messages(history)), kwargs)[0]
         url = kwargs.get("url")
         if isinstance(url, str):
             try:
@@ -585,7 +596,7 @@ def find_in_page_tool(pages: web.Pages) -> Tool:
     )
 
 
-def record_tool() -> Tool:
+def record_tool(notes: ledger.Ledger | None = None) -> Tool:
     """``record``, for research notes; :mod:`llm.ledger` rebuilds them from history."""
 
     def run(
@@ -603,14 +614,13 @@ def record_tool() -> Tool:
             "source": source,
         }
         try:
-            # Checked against an empty ledger: the real one is rebuilt from
-            # history, this call included once it has succeeded.
-            return ledger.Ledger().apply(args)
+            return (notes if notes is not None else ledger.Ledger()).apply(args)
         except ValueError as exc:
             raise ToolInputError(str(exc)) from exc
 
     return Tool(
         name=ledger.RECORD,
+        writes_notes=True,
         description=(
             "Keep notes on a question with many parts. Record each item you "
             "need to cover (a restaurant, a product, a claim to check) when you "

@@ -536,3 +536,60 @@ def test_interrupted_round_drops_empty_messages_and_partial_tool_calls() -> None
     assert len(s2.messages) == 2
     assert s2.messages[1].content == "partial"
     assert s2.messages[1].tool_calls == []
+
+
+def test_reused_id_keeps_earlier_stub_and_notes(make_session: Any) -> None:
+    session = make_session(tools=web_toolbox())
+    session.messages = [
+        *_researched(150_000),
+        *_recorded({"item": "A", "status": "done"}, "c0"),
+        Message("assistant", "", [ToolCall("c0", "oops", "{}")]),
+        Message("tool", "Error: no tool", tool_call_id="c0"),
+    ]
+    assert "https://p0.com" in _sent_tools(session)[0]
+    assert "A [done]" in session.notes()
+
+
+def test_record_acknowledges_current_state_without_memoizing(make_session: Any) -> None:
+    writes = [
+        {"item": "A", "status": "done"},
+        {"item": "A", "finding": "x"},
+        {"items": ["A"]},
+        {"item": "A", "status": "todo"},
+        {"item": "A", "status": "done"},
+    ]
+    rounds = [tool_call_chunks("record", json.dumps(args)) for args in writes]
+    session = make_session(rounds=[*rounds, [text_chunk("end")]], tools=web_toolbox())
+    list(session.stream("go"))
+    results = _sent_tools(session)
+    assert "A is done" in results[1]
+    assert "already in notes" in results[2]
+    assert "same call" not in results[4]
+    assert "A [done]" in session.notes()
+
+
+@pytest.mark.parametrize("other_index", [0, 1])
+def test_ambiguous_batch_is_never_executed(make_session: Any, other_index: int) -> None:
+    chunks = [
+        *tool_call_chunks("record", '{"item":"a"}', "id"),
+        *tool_call_chunks(
+            "record", '{"item":"b"}', "id" if other_index else "different", other_index
+        ),
+    ]
+    session = make_session(chunks=chunks, tools=web_toolbox(), tool_budget=1)
+    list(session.stream("go"))
+    assert session.last_turn.outcome == "invalid"
+    assert not session.last_events["calls"]
+
+
+def test_missing_ids_are_synthesized_per_call(make_session: Any) -> None:
+    rounds = [
+        tool_call_chunks("record", json.dumps({"item": i}), "") for i in ("a", "b")
+    ]
+    session = make_session(rounds=[*rounds, [text_chunk("end")]], tools=web_toolbox())
+    deltas = list(session.stream("go"))
+    ids = [m.tool_call_id for m in session.messages if m.role == "tool"]
+    assert len(set(ids)) == 2
+    local = [d.call_id for d in deltas if d.kind == "tool_call"]
+    assert len(set(local)) == 2
+    assert local == [d.call_id for d in deltas if d.kind == "tool_result"]

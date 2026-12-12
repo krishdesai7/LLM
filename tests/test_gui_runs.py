@@ -148,7 +148,12 @@ def test_each_tool_round_is_persisted_before_the_next_starts(
         "tool",
     ]
     client.gates[1, 0].set()
-    _collect(run)
+    events = _collect(run)
+    request, result = [e for e in events if e["type"].startswith("tool_")]
+    stored = store.load(chat_id).messages
+    assert request["call_id"] == result["call_id"] == stored[1].tool_calls[0].local_id
+    assert stored[0].turn
+    assert result["run_id"] == stored[0].turn.id
     assert store.load(chat_id).messages[-1].content == "done"
 
 

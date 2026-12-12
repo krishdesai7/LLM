@@ -20,9 +20,9 @@ from typing import TYPE_CHECKING, Any, Final
 from . import repair
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
-    from .chat import Message
+    from .chat import Message, ToolCall
 
 __all__ = [
     "DELEGATE",
@@ -31,6 +31,7 @@ __all__ = [
     "STATUSES",
     "Ledger",
     "normalize_status",
+    "paired_calls",
     "report",
 ]
 
@@ -92,6 +93,27 @@ class _Entry:
         return lines
 
 
+def paired_calls(messages: Sequence[Message]) -> Iterator[tuple[int, ToolCall]]:
+    """Yield (result index, request) in request order, scoped to one batch.
+
+    A live batch may still be awaiting some responses. Never pair across
+    an intervening assistant or user message, even for equal provider IDs.
+    """
+    for index, message in enumerate(messages):
+        calls = message.tool_calls
+        if not calls or len({call.id for call in calls}) != len(calls):
+            continue
+        results: dict[str | None, int] = {}
+        for pos in range(index + 1, len(messages)):
+            if messages[pos].role != "tool":
+                break
+            key = messages[pos].tool_call_id
+            results[key] = -1 if key in results else pos
+        for call in calls:
+            if (result := results.get(call.id, -1)) >= 0:
+                yield result, call
+
+
 class Ledger:
     """Items the model is researching, in the order it first recorded them."""
 
@@ -104,22 +126,20 @@ class Ledger:
     @classmethod
     def from_messages(cls, messages: Sequence[Message]) -> Ledger:
         """The ledger as the conversation's successful ``record`` calls left it."""
-        results = {m.tool_call_id: m.content for m in messages if m.role == "tool"}
         ledger = cls()
-        for message in messages:
-            for call in message.tool_calls:
-                tool = repair.canonical_name(call.name, (RECORD, DELEGATE))
-                result = results.get(call.id)
-                if tool is None or result is None or result.startswith("Error:"):
-                    continue
-                try:
-                    args, _ = repair.parse_arguments(call.arguments)
-                    if tool == RECORD:
-                        ledger.apply(args)
-                    elif isinstance(args.get("item"), str):
-                        ledger.apply(_from_report(args["item"], result))
-                except ValueError:
-                    continue
+        for index, call in paired_calls(messages):
+            tool = repair.canonical_name(call.name, (RECORD, DELEGATE))
+            result = messages[index].content
+            if tool is None or result.startswith("Error:"):
+                continue
+            try:
+                args, _ = repair.parse_arguments(call.arguments)
+                if tool == RECORD:
+                    ledger.apply(args)
+                elif isinstance(args.get("item"), str):
+                    ledger.apply(_from_report(args["item"], result))
+            except ValueError:
+                continue
         return ledger
 
     def names(self) -> list[str]:
@@ -148,6 +168,8 @@ class Ledger:
             if any(note) and note not in entry.findings:
                 entry.findings.append(note)
             parts.append(f"{entry.name} is {_LABELS[entry.status]}")
+            if note[0] != finding:
+                parts.append(f"finding shortened to {FINDING_CHARS} characters")
         return "Recorded: " + "; ".join(parts) + "."
 
     def render(self) -> str:

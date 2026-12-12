@@ -257,6 +257,9 @@ class Delta:
 
     kind: DeltaKind
     text: str
+    call_id: str | None = None
+    parent_call_id: str | None = None
+    replacement: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,7 +484,17 @@ class ChatSession:
             notice = (
                 f"recovered {count} tool call{'s' if count > 1 else ''} written as text"
             )
-            return [Delta(kind="notice", text=notice)], [], corrected
+            return (
+                [
+                    Delta(
+                        kind="notice",
+                        text=notice,
+                        replacement=self.messages[-1].content,
+                    )
+                ],
+                [],
+                corrected,
+            )
         if (
             can_recover
             and not corrected
@@ -493,7 +506,7 @@ class ChatSession:
                 "asking again"
             )
             return (
-                [Delta(kind="notice", text=notice)],
+                [Delta(kind="notice", text=notice, replacement="")],
                 [self.messages.pop(), Message(role="user", content=CORRECTION)],
                 True,
             )
@@ -608,7 +621,7 @@ class ChatSession:
         if not completed or outcome.failure:
             self.last_draft = body
         calls: list[ToolCall] = (
-            [partial.build(index) for index, partial in sorted(pending.items())]
+            [partial.build() for _, partial in sorted(pending.items())]
             if completed and not outcome.failure
             else []
         )
@@ -662,13 +675,17 @@ class ChatSession:
         handed: list[ToolCall] = []
         try:
             for index, call in enumerate(iterable=calls):
-                yield Delta(kind="tool_call", text=call.summary())
+                yield Delta(
+                    kind="tool_call", text=call.summary(), call_id=call.local_id
+                )
                 if index < budget and self.delegating and delegate.is_delegate(call):
                     handed.append(call)
                     continue
                 output, ran = self._run_one_call(call, within_budget=index < budget)
                 record_answer(call, output, count=ran)
-                yield Delta(kind="tool_result", text=_preview(output))
+                yield Delta(
+                    kind="tool_result", text=_preview(output), call_id=call.local_id
+                )
             if handed:
                 yield from delegate.run_all(self, handed, record_answer)
             self._append_budget_notes(budget=budget, count=len(calls))
@@ -684,7 +701,7 @@ class ChatSession:
             return "Error: not run, because this turn's tool budget is used up.", False
         if self.tools is None:
             return f"Error: {call.name} is not available", True
-        return self.tools.call(call.name, call.arguments), True
+        return self.tools.call(call.name, call.arguments, history=self.messages), True
 
     def _append_budget_notes(self, *, budget: int, count: int) -> None:
         left: int = max(0, budget - count)
@@ -797,11 +814,12 @@ class _RoundOutcome:
         if self.reason == "stop" and not pending:
             return None if body else Outcome.EMPTY
         if self.reason == "tool_calls" and pending:
-            return (
-                None
-                if all(call.name.strip() for call in pending.values())
-                else Outcome.INVALID
+            ids = [call.id for call in pending.values() if call.id]
+            valid = len(set(ids)) == len(ids) and all(
+                i >= 0 and call.name.strip() and not call.ambiguous
+                for i, call in pending.items()
             )
+            return None if valid else Outcome.INVALID
         return {
             None: Outcome.EOF,
             "length": Outcome.LENGTH,
@@ -898,9 +916,11 @@ class _PartialCall:
     name: str = ""
     arguments: str = ""
 
-    def build(self, index: int = 0) -> ToolCall:
+    ambiguous: bool = False
+
+    def build(self) -> ToolCall:
         return ToolCall(
-            id=self.id or f"call_{index}",
+            id=self.id or f"call_{uuid4().hex}",
             name=self.name,
             arguments=self.arguments,
         )
@@ -933,11 +953,15 @@ def _collect_tool_calls(chunk: Any, pending: dict[int, _PartialCall]) -> None:
             _index_for(pending, fragment), _PartialCall()
         )
         if getattr(fragment, "id", None):
+            if partial.id and partial.id != fragment.id:
+                partial.ambiguous = True
             partial.id = fragment.id
         function: Any | None = getattr(fragment, "function", None)
         if function is None:
             continue
         if getattr(function, "name", None):
+            if partial.name and partial.name != function.name:
+                partial.ambiguous = True
             partial.name = function.name
         if getattr(function, "arguments", None):
             partial.arguments += function.arguments
@@ -953,9 +977,7 @@ def _shortened(messages: list[Message], *, keep: int) -> list[Message]:
     Once a result is shortened it stays shortened, so the prefix providers
     cache stays stable from one round to the next.
     """
-    calls: dict[str, ToolCall] = {
-        call.id: call for message in messages for call in message.tool_calls
-    }
+    calls = dict(ledger.paired_calls(messages))
     unread: int = next(
         (
             i + 1
@@ -973,7 +995,7 @@ def _shortened(messages: list[Message], *, keep: int) -> list[Message]:
         size = len(message.content)
         seen += size
         if index < unread and seen > keep and size > ELIDE_OVER:
-            call: ToolCall | None = calls.get(message.tool_call_id or "")
+            call = calls.get(index)
             sent[index] = replace(message, content=_stub(message.content, call))
     return sent
 

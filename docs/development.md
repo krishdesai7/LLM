@@ -40,6 +40,8 @@ for delta in session.stream("hello"):
 - `tool_result`
 - `notice`
 
+Match tool calls and results using `Delta.call_id` (stored as `ToolCall.local_id`). Worker calls carry their delegate's ID in `parent_call_id`. The provider's `ToolCall.id` only identifies a request within its assistant batch. A notice with `replacement` set replaces the current streamed answer segment, including when the replacement is an empty string.
+
 After exhausting the stream, check `session.last_turn.outcome` for completion and `session.last_turn.workers` for individual worker outcomes. The counters in `last_events` include worker activity. A nonempty answer requires an explicit `stop` finish reason. A tool batch requires `tool_calls`. Streams without terminal metadata are treated as incomplete, even if text arrived. `session.last_draft` preserves text from an interrupted round.
 
 Reasoning and tool chatter never leak into the answer. A tool is just a schema plus a callable, so writing your own takes a few lines:

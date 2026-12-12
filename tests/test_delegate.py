@@ -304,3 +304,21 @@ def test_stopped_worker_does_not_disqualify_root(tmp_path: Path) -> None:
     assert run.answer == "Final."
     assert run.outcome == "complete"
     assert list(run.workers.values()) == ["stopped"]
+
+
+def test_child_activity_has_distinct_ids_and_parent() -> None:
+    def child(_task: str, i: int) -> list[Any]:
+        if i == 0:
+            return tool_call_chunks("web_search", '{"query":"child"}', "d0")
+        return [text_chunk("ok")]
+
+    session = _session(_one_delegation(child))
+    deltas = list(session.stream("go"))
+    parent, worker = [d for d in deltas if d.kind == "tool_call"]
+    assert worker.parent_call_id == parent.call_id
+    assert worker.call_id != parent.call_id
+    assert [d.call_id for d in deltas if d.kind == "tool_result"] == [
+        worker.call_id,
+        parent.call_id,
+    ]
+    assert list(session.last_turn.workers) == [parent.call_id]

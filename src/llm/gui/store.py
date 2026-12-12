@@ -512,7 +512,12 @@ def _without_dangling_tool_calls(messages: list[Message]) -> list[Message]:
             results.append(messages[index])
             index += 1
         answered = {result.tool_call_id for result in results}
-        if {call.id for call in message.tool_calls} <= answered:
+        requested = {call.id for call in message.tool_calls}
+        if (
+            requested == answered
+            and "" not in requested
+            and len(requested) == len(message.tool_calls) == len(results)
+        ):
             kept.extend([message, *results])
         elif message.content or message.reasoning:
             kept.append(replace(message, tool_calls=[]))

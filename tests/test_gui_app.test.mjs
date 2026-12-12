@@ -284,7 +284,7 @@ function makeCtx(options = {}) {
   ctx.__canceled = canceledRafs;
   ctx.__scheduled = scheduledRafs;
   return vm.runInContext(
-    "({ state, els, money, seconds, compact, describeResult, stripRecoveredCallText, splitTaggedText, readEvents, Turn, groupOf, fillMarkdown, openChat, openSettings, saveSettings, getCanceledRafs: () => __canceled, getScheduledRafs: () => __scheduled })",
+    "({ state, els, money, seconds, compact, describeResult, readEvents, Turn, groupOf, fillMarkdown, openChat, openSettings, saveSettings, getCanceledRafs: () => __canceled, getScheduledRafs: () => __scheduled })",
     ctx,
   );
 }
@@ -332,25 +332,14 @@ test("formatting helpers cover money sign, seconds rounding, compact, describeRe
   assert.equal(gui.groupOf(startOfToday - 10 * 86400), "Older");
 });
 
-test("stripRecoveredCallText and splitTaggedText clean leaked call syntax and parse delegate prefixes", () => {
+test("the canonical replacement keeps ordinary JSON preceding a recovered call", () => {
   const gui = makeCtx();
-  assert.equal(
-    gui.stripRecoveredCallText("Checking now.<|tool_call_begin|>functions.fetch_url:0"),
-    "Checking now.",
-  );
-  assert.equal(
-    gui.stripRecoveredCallText("Look:\n```json\n{\"name\": \"web_search\"}\n```"),
-    "Look:",
-  );
-  assert.equal(
-    gui.stripRecoveredCallText('fetch_url({"url": "https://a.com"})'),
-    "",
-  );
-  assert.deepEqual(
-    { ...gui.splitTaggedText("[Via Carota] web_search({})") },
-    { label: "Via Carota", body: "web_search({})" },
-  );
-  assert.equal(gui.splitTaggedText("plain tool output"), null);
+  const turn = new gui.Turn(new FakeElement("div"));
+  const example = '{"example": 1}';
+  turn.handle({ type: "text", text: example + '\nfetch_url({})' });
+  turn.handle({ type: "notice", text: "recovered", replacement: example });
+  assert.equal(turn.root.querySelectorAll(".answer").length, 1);
+  assert.match(turn.root.querySelector(".answer").textContent, /example/);
 });
 
 test("readEvents parses split SSE frames and flushes trailing buffered event without final delimiter", async () => {
@@ -386,11 +375,11 @@ test("Turn handles thinking durations, raf cancellation, recovered notice cleanu
   assert.equal(gui.getCanceledRafs().length, 1);
 
   turn.handle({ type: "reasoning", text: "more", at: 20 });
-  turn.handle({ type: "tool_call", text: 'delegate({"item": "Via Carota"})', at: 23.4 });
-  turn.handle({ type: "tool_call", text: 'delegate({"item": "Lilia"})', at: 24.0 });
-  turn.handle({ type: "tool_call", text: '[Via Carota] web_search({"query": "menu"})', at: 24.5 });
-  turn.handle({ type: "tool_result", text: "[Lilia] Done." });
-  turn.handle({ type: "tool_result", text: "[Via Carota] Done." });
+  turn.handle({ type: "tool_call", text: 'delegate({"item": "Via Carota"})', call_id: "a", at: 23.4 });
+  turn.handle({ type: "tool_call", text: 'delegate({"item": "Lilia"})', call_id: "b", at: 24.0 });
+  turn.handle({ type: "tool_call", text: '[Via Carota] web_search({"query": "menu"})', call_id: "c", parent_call_id: "a", at: 24.5 });
+  turn.handle({ type: "tool_result", call_id: "b", text: "[Lilia] Done." });
+  turn.handle({ type: "tool_result", call_id: "a", text: "[Via Carota] Done." });
 
   const thinkSummaries = turn.root
     .querySelectorAll("details.think summary")
@@ -405,7 +394,7 @@ test("Turn handles thinking durations, raf cancellation, recovered notice cleanu
   // Notice for unrecoverable or empty recovered call removes the current raw streamed answer div.
   turn.handle({ type: "text", text: '{"name": "fetch_url"}', at: 25 });
   assert.equal(turn.root.querySelectorAll(".answer").length, 2);
-  turn.handle({ type: "notice", text: "recovered 1 tool call from text" });
+  turn.handle({ type: "notice", text: "recovered 1 tool call from text", replacement: "" });
   assert.equal(turn.root.querySelectorAll(".answer").length, 1);
 });
 
@@ -487,4 +476,16 @@ test("incomplete outcomes remain visible with work hidden", () => {
   turn.handle({ type: "text", text: "partial" });
   turn.handle({ type: "done", outcome: "cancelled" });
   assert.match(turn.root.querySelector(".outcome").textContent, /cancelled/i);
+});
+
+test("a ranked search result cannot be mistaken for a delegate report", () => {
+  const gui = makeCtx();
+  const turn = new gui.Turn(new FakeElement("div"));
+  turn.handle({type:"tool_call", call_id:"a", text:"delegate(A)"});
+  turn.handle({type:"tool_call", call_id:"b", text:"web_search({})"});
+  turn.handle({type:"tool_result", call_id:"b", text:"[1] New article"});
+  turn.handle({type:"tool_result", call_id:"a", text:"[A] Sub-agent report"});
+  const rows = turn.root.querySelectorAll(".tool");
+  assert.match(rows[0].querySelector(".result").textContent, /Sub-agent/);
+  assert.match(rows[1].querySelector(".result").textContent, /New article/);
 });

@@ -203,24 +203,6 @@ function keepingPinned(change) {
 
 // -- one assistant turn -------------------------------------------------------------
 
-function stripRecoveredCallText(text) {
-  let out = text
-    .replace(/<\|tool_calls_section_begin\|>[\s\S]*$/u, "")
-    .replace(/<\|tool_call_begin\|>[\s\S]*$/u, "")
-    .replace(/<\uff5ctool\u2581[\s\S]*$/u, "")
-    .replace(/<tool_call>[\s\S]*<\/tool_call>/g, "")
-    .trimEnd();
-  out = out.replace(/(?:^|\n)```[\w-]*[ \t]*\n[\s\S]*?\n```\s*$/u, "").trimEnd();
-  out = out.replace(/(?:^|\n)[ \t]*[\[{][\s\S]*$/u, "").trimEnd();
-  out = out.replace(/(?:^|\n)[ \t`]*[\w.-]+\(\{[\s\S]*$/u, "").trimEnd();
-  return out;
-}
-
-function splitTaggedText(text) {
-  const match = /^\[([^\]]+)\]\s+(.*)$/s.exec(text);
-  return match ? { label: match[1], body: match[2] } : null;
-}
-
 class Turn {
   constructor(parent) {
     this.root = el("div", "turn");
@@ -236,8 +218,7 @@ class Turn {
     parent.append(this.root);
     this.think = null; // the thinking block still receiving text
     this.answer = null; // the answer segment still receiving text
-    this.openCalls = []; // parent tool rows awaiting their results in order
-    this.delegateCalls = []; // parent delegate rows paired by [label] or FIFO
+    this.openCalls = new Map();
     this.calls = 0;
     this.running = true;
   }
@@ -259,9 +240,9 @@ class Turn {
     switch (event.type) {
       case "reasoning": return this.reasoning(event.text, event.at);
       case "text": return this.text(event.text, event.at);
-      case "tool_call": return this.toolCall(event.text, event.at);
-      case "tool_result": return this.toolResult(event.text);
-      case "notice": return this.notice(event.text);
+      case "tool_call": return this.toolCall(event.text, event.at, event.call_id);
+      case "tool_result": return this.toolResult(event.text, event.call_id);
+      case "notice": return this.notice(event.text, event.replacement);
       case "usage":
         return void this.root.append(el("div", "usage", `${event.prompt} in / ${event.completion} out`));
       case "error": return this.error(event.text, event.at);
@@ -333,53 +314,32 @@ class Turn {
     this.answer = null;
   }
 
-  notice(text) {
-    if (text.startsWith("the reply wrote a tool call as text that couldn't be read") && this.answer) {
+  notice(text, replacement) {
+    if (typeof replacement === "string") {
       this.cancelScheduledRender();
-      this.answer.div.remove();
+      this.answer?.div.remove();
       this.answer = null;
-    } else if (text.startsWith("recovered ") && this.answer) {
-      this.answer.text = stripRecoveredCallText(this.answer.text);
-      if (!this.answer.text) {
-        this.cancelScheduledRender();
-        this.answer.div.remove();
-        this.answer = null;
-      } else {
-        this.closeAnswer();
-      }
+      if (replacement) this.addAnswer(replacement);
     }
     this.root.append(el("div", "notice", text));
   }
 
-  toolCall(text, at) {
+  toolCall(text, at, id) {
     this.closeThinking(at);
     this.closeAnswer();
     this.markInterim();
     const row = el("div", "tool", text);
     this.root.append(row);
-    if (!splitTaggedText(text)) {
-      if (text.startsWith("delegate(")) this.delegateCalls.push({ text, row });
-      else this.openCalls.push(row);
-    }
+    if (id) this.openCalls.set(id, row);
     this.calls += 1;
     this.updateWork();
     return row;
   }
 
-  toolResult(text) {
-    const tagged = splitTaggedText(text);
-    if (tagged && this.delegateCalls.length > 0) {
-      const needle = tagged.label.replace(/…$/, "");
-      let index = needle === "delegate"
-        ? -1
-        : this.delegateCalls.findIndex((entry) => entry.text.includes(needle));
-      if (index === -1) index = 0;
-      const [matched] = this.delegateCalls.splice(index, 1);
-      matched.row.append(el("span", "result", `↳ ${text}`));
-      return;
-    }
-    const row = this.openCalls.shift();
+  toolResult(text, id) {
+    const row = this.openCalls.get(id);
     if (!row) return;
+    this.openCalls.delete(id);
     row.append(el("span", "result", `↳ ${text}`));
   }
 
@@ -437,7 +397,7 @@ function renderMessages(messages) {
     turn ??= new Turn(els.column);
     turn.finish(undefined, terminal);
   }
-  const calls = new Map(); // tool_call_id -> its row
+  const calls = new Map(); // provider ID -> local ID within one batch
   for (const message of messages) {
     if (message.role === "user") {
       finishTurn();
@@ -445,17 +405,19 @@ function renderMessages(messages) {
       els.column.append(el("div", "user", message.content));
       turn = null;
     } else if (message.role === "assistant") {
+      calls.clear();
       turn ??= new Turn(els.column);
       if (message.reasoning) turn.addThinking(message.reasoning, message.reasoning_seconds);
       if (message.content) turn.addAnswer(message.content); // streamed before its calls
       for (const call of message.tool_calls) {
-        calls.set(call.id, turn.toolCall(`${call.name}(${compact(call.arguments)})`));
+        const id = call.local_id || call.id; // Older chats only stored provider IDs.
+        calls.set(call.id, id);
+        turn.toolCall(`${call.name}(${compact(call.arguments)})`, undefined, id);
       }
       turn.running = false;
       turn.updateWork();
     } else if (message.role === "tool") {
-      const row = calls.get(message.tool_call_id);
-      if (row) row.append(el("span", "result", `↳ ${describeResult(message.content)}`));
+      turn?.toolResult(describeResult(message.content), calls.get(message.tool_call_id));
     }
   }
   finishTurn();

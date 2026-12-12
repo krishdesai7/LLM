@@ -477,3 +477,24 @@ def test_unicode_separators_inside_messages(store: ChatStore) -> None:
     message = Message("assistant", "a\u0085b\u2028c\u2029d")
     store.append_message(chat_id, message)
     assert store.load(chat_id).messages == [message]
+
+
+def test_reused_ids_out_of_order_and_duplicate_batch(store: ChatStore) -> None:
+    from llm.ledger import Ledger
+
+    chat_id = store.create(SETTINGS)
+    write = ToolCall("a", "record", '{"item":"X","status":"done"}')
+    for message in [
+        Message("assistant", "", [write, _call("b")]),
+        Message("tool", "Error: b", tool_call_id="b"),
+        Message("tool", "Recorded.", tool_call_id="a"),
+        Message("assistant", "", [_call("a")]),
+        Message("tool", "Error: a", tool_call_id="a"),
+        Message("assistant", "", [_call("b"), _call("b")]),
+        Message("tool", "ambiguous", tool_call_id="b"),
+    ]:
+        store.append_message(chat_id, message)
+    saved = store.load(chat_id).messages
+    assert len(saved) == 5
+    assert saved[0].tool_calls[0].local_id == write.local_id
+    assert Ledger.from_messages(saved).status_of("X") == "done"
