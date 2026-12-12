@@ -98,11 +98,11 @@ Establish a green check baseline before touching application behavior.
 
 ## Phase 6: Evals (`src/llm/evals/`)
 
-- [ ] **Runner & cassette robustness**
+- [x] **Runner & cassette robustness**
     - Fix `if budget is not None:` in [runner.py](file:///Users/krish/Developer/LLM/src/llm/evals/runner.py#L194) and `min=1` on `--budget`.
     - Validate `data.get("task")` type, reject duplicate task IDs, fix `missed` deduplication by check name, show `run.error` in `detail`, and include sub-agent totals in `totals`.
     - Catch corrupt cassette JSON into `SuiteError` in [cassette.py](file:///Users/krish/Developer/LLM/src/llm/evals/cassette.py#L47) and share `web.normalize_url`.
-- [ ] **Strengthen** `research.toml` **checks**
+- [x] **Strengthen** `research.toml` **checks**
     - Split `re-flags` short name vs inline letter into separate checks; add a check for the non-MIT answer in `package-licenses` and relax brittle single-line regexes.
 
 ---

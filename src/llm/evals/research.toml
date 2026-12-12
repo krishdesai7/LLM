@@ -56,23 +56,31 @@ license.
 
   [[task.expect]]
   name = "httpx is BSD"
-  any = ['httpx[^\n]{0,80}BSD']
+  any = ['httpx(?:(?!prompt[-_ ]toolkit|\brich\b|\btyper\b|\bquestionary\b)[\s\S]){0,180}\bBSD\b']
 
   [[task.expect]]
   name = "prompt-toolkit is BSD"
-  any = ['prompt[-_ ]toolkit[^\n]{0,80}BSD']
+  any = ['prompt[-_ ]toolkit(?:(?!\bhttpx\b|\brich\b|\btyper\b|\bquestionary\b)[\s\S]){0,180}\bBSD\b']
 
   [[task.expect]]
   name = "rich is MIT"
-  any = ['\brich\b[^\n]{0,60}\bMIT\b']
+  any = ['\brich\b(?:(?!\bhttpx\b|prompt[-_ ]toolkit|\btyper\b|\bquestionary\b)[\s\S]){0,180}\bMIT\b']
 
   [[task.expect]]
   name = "typer is MIT"
-  any = ['typer[^\n]{0,60}\bMIT\b']
+  any = ['\btyper\b(?:(?!\bhttpx\b|prompt[-_ ]toolkit|\brich\b|\bquestionary\b)[\s\S]){0,180}\bMIT\b']
 
   [[task.expect]]
   name = "questionary is MIT"
-  any = ['questionary[^\n]{0,60}\bMIT\b']
+  any = ['\bquestionary\b(?:(?!\bhttpx\b|prompt[-_ ]toolkit|\brich\b|\btyper\b)[\s\S]){0,180}\bMIT\b']
+
+  [[task.expect]]
+  name = "names the non-MIT packages"
+  any = [
+    '(?:not[^\n]{0,40}\bMIT\b|non[- ]MIT)[\s\S]{0,160}\bhttpx\b[\s\S]{0,120}prompt[-_ ]toolkit',
+    '(?:not[^\n]{0,40}\bMIT\b|non[- ]MIT)[\s\S]{0,160}prompt[-_ ]toolkit[\s\S]{0,120}\bhttpx\b',
+    '(?:httpx|prompt[-_ ]toolkit)[\s\S]{0,80}(?:httpx|prompt[-_ ]toolkit)[^\n]{0,60}(?:not|aren.?t|don.?t|neither|outside|non[- ]MIT)[^\n]{0,40}\bMIT\b',
+  ]
 
 [[task]]
 id = "teapot"
@@ -135,16 +143,24 @@ its inline letter.
   any = ['re\.VERBOSE', '\bVERBOSE\b']
 
   [[task.expect]]
-  name = "verbose's inline letter"
-  any = ['\(\?x\)', 're\.X\b']
+  name = "VERBOSE short name"
+  any = ['re\.X\b', '`X`', '(?:short|abbrev|alias)[^\n]{0,40}(?<!\(\?)\bX\b(?!\))']
+
+  [[task.expect]]
+  name = "VERBOSE inline letter"
+  any = ['\(\?x\)', 'inline[^\n]{0,40}(?:\(\?x\)|`x`|\bx\b)']
 
   [[task.expect]]
   name = "DOTALL"
   any = ['re\.DOTALL', '\bDOTALL\b']
 
   [[task.expect]]
-  name = "DOTALL's inline letter"
-  any = ['\(\?s\)', 're\.S\b']
+  name = "DOTALL short name"
+  any = ['re\.S\b', '`S`', '(?:short|abbrev|alias)[^\n]{0,40}(?<!\(\?)\bS\b(?!\))']
+
+  [[task.expect]]
+  name = "DOTALL inline letter"
+  any = ['\(\?s\)', 'inline[^\n]{0,40}(?:\(\?s\)|`s`|\bs\b)']
 
 [[task]]
 id = "database-licenses"
@@ -164,7 +180,7 @@ you got it from.
 
   [[task.expect]]
   name = "DuckDB is MIT"
-  any = ['DuckDB[^\n]{0,80}\bMIT\b']
+  any = ['DuckDB(?:(?!SQLite|PostgreSQL)[\s\S]){0,180}\bMIT\b']
 
 [[task]]
 id = "nyc-italian-vegetarian"

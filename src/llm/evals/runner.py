@@ -155,7 +155,12 @@ def _task(raw: Any, path: Path) -> Task:
         msg = f"every [[task]] in {path} must be a table"
         raise SuiteError(msg)
     raw_id, raw_prompt = raw.get("id"), raw.get("prompt")
-    if not isinstance(raw_id, str) or not isinstance(raw_prompt, str) or not raw_id or not raw_prompt.strip():
+    if (
+        not isinstance(raw_id, str)
+        or not isinstance(raw_prompt, str)
+        or not raw_id
+        or not raw_prompt.strip()
+    ):
         msg = f"every [[task]] in {path} needs a string id and prompt"
         raise SuiteError(msg)
     task_id = _validate_task_id(raw_id, path)

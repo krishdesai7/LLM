@@ -378,3 +378,134 @@ def test_the_command_passes_the_depth_on(
     assert depths == ["research"]
     saved = next((tmp_path / "llm" / "evals" / "runs").glob("*.json"))
     assert json.loads(saved.read_text())["runs"][0]["depth"] == "research"
+
+
+def test_duplicate_task_ids_and_non_list_tasks_raise_suite_error(
+    tmp_path: Path,
+) -> None:
+    dup = tmp_path / "dup.toml"
+    dup.write_text(
+        '[[task]]\nid = "a"\nprompt = "p1"\n[[task]]\nid = "a"\nprompt = "p2"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(evals.SuiteError, match="duplicate task id"):
+        evals.load_suite(dup)
+
+    bad_type = tmp_path / "bad_type.toml"
+    bad_type.write_text('task = "not a list"\n', encoding="utf-8")
+    with pytest.raises(evals.SuiteError, match="must be a list"):
+        evals.load_suite(bad_type)
+
+
+def test_score_does_not_drop_missed_checks_sharing_a_name() -> None:
+    task = Task(
+        id="t",
+        prompt="p",
+        expect=[Check("dup", ["alpha"]), Check("dup", ["beta"])],
+    )
+    sc = evals.score(task, "alpha only")
+    assert sc.met == ["dup"]
+    assert sc.missed == ["dup"]
+    assert sc.coverage == pytest.approx(0.5)
+
+
+@pytest.mark.usefixtures("live")
+def test_zero_explicit_budget_overrides_depth_default(tmp_path: Path) -> None:
+    client = _scripted([text_chunk("418")])
+    run = evals.run_task(TASK, REF, client, cassettes=tmp_path, mode="record", budget=0)
+    assert (run.soft_limit, run.hard_limit) == (0, 0)
+
+
+def test_corrupt_cassette_raises_suite_error_and_urls_normalize(
+    tmp_path: Path, live: dict[str, list[str]]
+) -> None:
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    with (
+        pytest.raises(evals.SuiteError, match="could not read cassette"),
+        Cassette(corrupt),
+    ):
+        pass
+
+    norm = tmp_path / "norm.json"
+    with Cassette(norm, mode="record"):
+        web.read("HTTPS://Example.COM:443/Menu/#top")
+    with Cassette(norm, mode="offline"):
+        assert (
+            web.read("https://example.com/Menu/")
+            == "page at HTTPS://Example.COM:443/Menu/#top"
+        )
+    assert len(live["read"]) == 1
+
+
+def test_report_shows_errors_and_subagent_totals() -> None:
+    from rich.console import Console
+
+    runs = [
+        evals.Run(
+            task="t1",
+            model="fake/a",
+            answered=True,
+            calls=3,
+            events={"delegated": 2},
+        ),
+        evals.Run(
+            task="t2",
+            model="fake/a",
+            answered=False,
+            calls=1,
+            events={"delegated": 1},
+            error="RuntimeError: rate limited",
+        ),
+    ]
+    detail, totals = evals.report(runs)
+    console = Console(width=200, record=True)
+    console.print(detail)
+    console.print(totals)
+    rendered = console.export_text()
+    assert "RuntimeError: rate limited" in rendered
+    assert "agents" in [col.header for col in totals.columns]
+    # Sum of delegated agents for fake/a = 2 + 1 = 3.
+    agents_col = next(c for c in totals.columns if c.header == "agents")
+    assert list(agents_col._cells) == ["3"]
+
+
+def test_eval_cli_rejects_non_positive_budget() -> None:
+    result = CliRunner().invoke(app, ["eval", "-m", "fake/a", "--budget", "0"])
+    assert result.exit_code == 2
+
+
+def test_research_suite_checks_re_flags_and_package_licenses_accurately() -> None:
+    tasks = {task.id: task for task in evals.load_suite()}
+
+    re_task = tasks["re-flags"]
+    incomplete_re = evals.score(re_task, "Use re.VERBOSE and re.DOTALL.")
+    assert "VERBOSE short name" in incomplete_re.missed
+    assert "VERBOSE inline letter" in incomplete_re.missed
+    assert "DOTALL short name" in incomplete_re.missed
+    assert "DOTALL inline letter" in incomplete_re.missed
+    full_re = evals.score(
+        re_task,
+        "VERBOSE (re.X, inline (?x)) and DOTALL (re.S, inline (?s)).",
+    )
+    assert full_re.coverage == pytest.approx(1.0)
+
+    pkg_task = tasks["package-licenses"]
+    missing_non_mit = evals.score(
+        pkg_task,
+        "httpx: BSD\nprompt-toolkit: BSD\nrich: MIT\ntyper: MIT\nquestionary: MIT",
+    )
+    assert missing_non_mit.missed == ["names the non-MIT packages"]
+
+    multiline_with_wrong_bleed = evals.score(
+        pkg_task,
+        "### httpx\nBSD-3-Clause\n"
+        "### prompt-toolkit\nBSD-3-Clause\n"
+        "### rich\nMIT\n"
+        "### typer\nApache-2.0\n"
+        "### questionary\nMIT\n"
+        "Not under MIT: httpx, prompt-toolkit.",
+    )
+    assert "typer is MIT" in multiline_with_wrong_bleed.missed
+    assert "httpx is BSD" in multiline_with_wrong_bleed.met
+    assert "names the non-MIT packages" in multiline_with_wrong_bleed.met
