@@ -19,6 +19,7 @@ import re
 import secrets
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -440,10 +441,8 @@ class _Body:
     spent: float = 0.0
 
     def safe_take(self, record: dict[str, Any]) -> None:
-        try:
+        with suppress(ValueError, KeyError, TypeError):
             self.take(record)
-        except ValueError, KeyError, TypeError:
-            pass  # a truncated or damaged line: skip it
 
     def take(self, record: dict[str, Any]) -> None:
         """Fold in one record; raises on a damaged one, changing nothing."""

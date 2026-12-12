@@ -12,6 +12,7 @@ from llm.gui.store import ChatNotFoundError, ChatStore, Settings, default_root
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Any
 
 SETTINGS = Settings(model="fake/fake-1")
 
@@ -414,7 +415,7 @@ def test_concurrent_appends_stay_valid_jsonl(store: ChatStore) -> None:
         try:
             for j in range(10):
                 store.append_message(chat_id, Message("user", f"msg-{idx}-{j}"))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # ruff: ignore[blind-except]
             errors.append(exc)
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
@@ -428,7 +429,7 @@ def test_concurrent_appends_stay_valid_jsonl(store: ChatStore) -> None:
 
 def test_non_finite_values_are_rejected(store: ChatStore) -> None:
     chat_id = store.create(SETTINGS)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="JSON compliant"):
         store.set_settings(chat_id, Settings("fake/fake-1", temperature=float("nan")))
     with pytest.raises(ValueError, match="finite"):
         store.add_spent(chat_id, float("inf"))

@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from typing import TYPE_CHECKING, Any
 
 from openai import OpenAIError
@@ -107,11 +107,8 @@ class ChatRun:
     def _run_prepare(self) -> None:
         if self._prepare is None:
             return
-        try:
+        with suppress(Exception):
             self._prepare()
-        # ruff: ignore[blind-except] - cost preflight must not break reply completion
-        except Exception:
-            pass
 
     def cancel(self) -> None:
         """Stop after the next streamed fragment; what arrived is kept."""

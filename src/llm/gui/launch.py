@@ -35,7 +35,7 @@ HOST = "127.0.0.1"
 READY_TIMEOUT = 15.0
 
 
-_PENDING_REGISTRY: Registry | None = None
+_pending_registry: Registry | None = None
 
 
 class PortBusyError(LLMError):
@@ -46,7 +46,7 @@ def serve(
     registry: Registry, *, model: str | None, port: int, open_browser: bool
 ) -> None:
     """Run the GUI on ``127.0.0.1:port`` until interrupted."""
-    global _PENDING_REGISTRY  # noqa: PLW0603
+    global _pending_registry
     if model:
         registry.resolve(model)  # fail on a typo now, not in the first chat
     _ensure_free(port)
@@ -63,7 +63,7 @@ def serve(
     url = f"http://{HOST}:{port}/?token={token}"
     ui.console.print(f"[meta]chat GUI at[/meta] {url}", soft_wrap=True, highlight=False)
     ui.console.print("[meta]ctrl-c to stop[/meta]")
-    _PENDING_REGISTRY = registry
+    _pending_registry = registry
     try:
         if open_browser:
             threading.Thread(
@@ -71,7 +71,7 @@ def serve(
             ).start()
         _run_server(port)
     finally:
-        _PENDING_REGISTRY = None
+        _pending_registry = None
         for key, value in previous.items():
             if value is None:
                 os.environ.pop(key, None)
@@ -81,7 +81,7 @@ def serve(
 
 def app_factory() -> Litestar:
     """Build the app inside the server worker, from the launch environment."""
-    registry = _PENDING_REGISTRY or Registry.load()
+    registry = _pending_registry or Registry.load()
     model = os.environ.get(ENV_MODEL)
     if model:
         registry = replace(registry, default_model=model)
