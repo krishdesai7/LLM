@@ -100,7 +100,7 @@ def _read_cache(provider_name: str, ttl: float) -> list[str] | None:
         age: float = time.time() - path.stat().st_mtime
         if age > ttl:
             return None
-        data: Any = json.loads(path.read_text(encoding="utf-8"))
+        data: Any = json.loads(s=path.read_text(encoding="utf-8"))
     except OSError, ValueError:
         return None
     if isinstance(data, list) and all(isinstance(item, str) for item in data):

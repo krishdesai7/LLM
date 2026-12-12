@@ -14,8 +14,6 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import TYPE_CHECKING, Literal, cast, override
 
-from llm.repair import Recovered
-
 from . import delegate, ledger, repair
 
 if TYPE_CHECKING:
@@ -29,6 +27,7 @@ if TYPE_CHECKING:
     )
 
     from .registry import ModelRef, ReasoningReplay
+    from .repair import Recovered
     from .tools import ToolBox
 
 __all__: list[str] = ["ChatSession", "Delta", "Message", "ToolCall", "Usage"]
