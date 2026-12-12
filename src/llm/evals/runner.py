@@ -133,14 +133,23 @@ def load_suite(path: Path | None = None) -> list[Task]:
     return tasks
 
 
+def _validate_task_id(task_id: str, source: Path | None = None) -> str:
+    if (
+        not task_id
+        or task_id in {".", ".."}
+        or any(sep in task_id for sep in ("/", "\\", "\0"))
+    ):
+        where = f" in {source}" if source else ""
+        msg = f"invalid task id {task_id!r}{where}"
+        raise SuiteError(msg)
+    return task_id
+
+
 def _task(raw: Any, path: Path) -> Task:
     if not isinstance(raw, dict) or not raw.get("id") or not raw.get("prompt"):
         msg = f"every [[task]] in {path} needs an id and a prompt"
         raise SuiteError(msg)
-    task_id = str(raw["id"])
-    if task_id in {".", ".."} or any(sep in task_id for sep in ("/", "\\", "\0")):
-        msg = f"invalid task id {task_id!r} in {path}"
-        raise SuiteError(msg)
+    task_id = _validate_task_id(str(raw["id"]), path)
     return Task(
         id=task_id,
         prompt=" ".join(str(raw["prompt"]).split()),
@@ -200,7 +209,8 @@ def run_task(
         session.soft_budget = max(1, budget // 2)
     if not delegates:
         session.max_delegates = 0
-    cassette_path = cassettes / f"{task.id}.json"
+    task_id = _validate_task_id(task.id)
+    cassette_path = cassettes / f"{task_id}.json"
     if not cassette_path.resolve().is_relative_to(cassettes.resolve()):
         msg = f"invalid task id {task.id!r}"
         raise SuiteError(msg)

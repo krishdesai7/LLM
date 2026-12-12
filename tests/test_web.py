@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import httpx
 import pytest
@@ -183,6 +183,7 @@ def test_chunked_oversized_stream_stops_reading_early(
     chunks_read = 0
 
     class HugeStream(httpx.SyncByteStream):
+        @override
         def __iter__(self) -> Any:
             nonlocal chunks_read
             for _ in range(10):
@@ -237,7 +238,18 @@ def test_get_guarded_pins_dns_and_disables_proxy_env(
 
 
 @pytest.mark.parametrize("url", ["http://example.com:8080/", "https://example.com:22/"])
-def test_non_standard_ports_are_refused(url: str) -> None:
+def test_non_standard_ports_are_refused(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    import socket
+
+    monkeypatch.setattr(
+        web.socket,
+        "getaddrinfo",
+        lambda _host, port, *_a, **_k: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
     with pytest.raises(web.WebError, match="ports 80 and 443"):
         web.fetch(url)
 

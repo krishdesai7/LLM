@@ -62,7 +62,9 @@ def test_unsafe_task_ids_are_rejected(tmp_path: Path, bad_id: str) -> None:
     with pytest.raises(evals.SuiteError, match="invalid task id"):
         evals.load_suite(path)
     with pytest.raises(evals.SuiteError, match="invalid task id"):
-        evals.run_task(Task(id=bad_id, prompt="p"), REF, _scripted(), cassettes=tmp_path)
+        evals.run_task(
+            Task(id=bad_id, prompt="p"), REF, _scripted(), cassettes=tmp_path
+        )
 
 
 # -- scoring --------------------------------------------------------------------

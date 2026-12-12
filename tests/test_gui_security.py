@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from litestar import Litestar, get, post
@@ -10,6 +10,9 @@ from litestar.middleware import DefineMiddleware
 from litestar.testing import TestClient
 
 from llm.gui.security import COOKIE, Guard, cookie_name, make_token
+
+if TYPE_CHECKING:
+    from litestar.types import Receive, Scope, Send
 
 PORT = 8765
 LAUNCH_KEY = "launch-key-for-tests"
@@ -57,14 +60,13 @@ def test_no_cookie_is_403_with_relaunch_hint(client: TestClient[Litestar]) -> No
 
 def test_wrong_cookie_is_403(client: TestClient[Litestar]) -> None:
     assert (
-        client.get("/ping", headers={"cookie": f"{COOKIE_NAME}=nope"}).status_code == 403
+        client.get("/ping", headers={"cookie": f"{COOKIE_NAME}=nope"}).status_code
+        == 403
     )
 
 
 def test_non_ascii_cookie_is_403_not_a_crash(client: TestClient[Litestar]) -> None:
-    response = client.get(
-        "/ping", headers={b"cookie": f"{COOKIE_NAME}=tök€n".encode()}
-    )
+    response = client.get("/ping", headers={b"cookie": f"{COOKIE_NAME}=tök€n".encode()})
     assert response.status_code == 403
 
 
@@ -115,12 +117,18 @@ def test_multiple_cookie_headers_are_honored() -> None:
         }
 
         async def receive() -> dict[str, Any]:
+            await asyncio.sleep(0)
             return {"type": "http.request", "body": b""}
 
         async def send(event: dict[str, Any]) -> None:
+            await asyncio.sleep(0)
             sent.append(event)
 
-        await guard(scope, receive, send)
+        await guard(
+            cast("Scope", scope),
+            cast("Receive", receive),
+            cast("Send", send),
+        )
         return int(sent[0]["status"])
 
     ok_status = asyncio.run(

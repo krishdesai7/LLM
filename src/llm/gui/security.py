@@ -35,6 +35,7 @@ def cookie_name(port: int) -> str:
     """Port-scoped cookie name so parallel GUI instances do not overwrite each other."""
     return f"{COOKIE}_{port}"
 
+
 _DENIED = (
     b"<!doctype html><title>Forbidden</title>"
     b"<p>This page needs the link printed by <code>llm gui</code>. "
@@ -132,7 +133,7 @@ def _body(data: bytes) -> HTTPResponseBodyEvent:
 def _parse_headers(
     raw: object,
 ) -> tuple[str | None, str | None, str]:
-    """Extract Host, Origin, and combined Cookie header; reject duplicate Host/Origin."""
+    """Host, Origin, and combined Cookie header; reject duplicate Host or Origin."""
     hosts: list[str] = []
     origins: list[str] = []
     cookies: list[str] = []

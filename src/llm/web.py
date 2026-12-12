@@ -648,9 +648,6 @@ def _assert_public(url: str) -> list[str] | None:
     except ValueError as exc:
         msg = f"invalid port in URL {url!r}: {exc}"
         raise WebError(msg) from exc
-    if port is not None and port not in {80, 443}:
-        msg = f"refusing to fetch {host}:{port}: only ports 80 and 443 are allowed"
-        raise WebError(msg)
     try:
         infos = socket.getaddrinfo(
             host,
@@ -670,6 +667,9 @@ def _assert_public(url: str) -> list[str] | None:
         clean_ip = raw_ip.partition("%")[0]
         if clean_ip not in ips:
             ips.append(clean_ip)
+    if port is not None and port not in {80, 443}:
+        msg = f"refusing to fetch {host}:{port}: only ports 80 and 443 are allowed"
+        raise WebError(msg)
     return ips
 
 
