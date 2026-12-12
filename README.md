@@ -164,7 +164,7 @@ Every request starts with a short built-in preamble giving today's date, plus gu
 
 ## Web access
 
-With `--web` or `/web`, the model can call the tools `web_search`, `fetch_url`, `find_in_page` and `record` (research notes). It can also call `delegate`, which runs sub-agents. Tool calls show as they run:
+With `--web` or `/web`, the model can call the tools `web_search`, `fetch_url`, `find_in_page`, `record` (research notes) and `inspect` (saved passages and work items). It can also call `delegate`, which runs sub-agents. Tool calls show as they run:
 
 ```text
 > what changed in the latest uv release?
@@ -178,7 +178,7 @@ The latest release is …
 
 What to expect:
 
-- How many tool calls a turn makes depends on its depth: Quick, Normal (the default) or Research. The model is nudged to answer at a soft limit, and must answer at a hard one. See [the turn budget](docs/web-access.md#turn-budget).
+- How many tool calls a turn makes depends on its depth: Quick, Normal (the default) or Research. The parent and its workers share the tool allowance. The last model request is reserved for synthesis. See [the turn budget](docs/web-access.md#turn-budget).
 - Pages are read 6,000 characters at a time (25,000 for Reddit threads). Responses are capped at 2 MB.
 - `fetch_url` refuses non-public addresses (loopback, private ranges, link-local, cloud metadata), including on redirects.
 - Two distinct blocked paths pause new fetches from that site for two minutes. Fetching and searching the same page share a retry budget.
@@ -212,7 +212,7 @@ uv run llm fetch https://… --find vegetarian    # what find_in_page returns
 
 ### Reddit
 
-Reddit blocks scripted requests. Without setup, Reddit links fall back to RSS feeds, which allow about one page a minute and carry only some comments. For full comment threads, point `LLM_REDDIT_URL` at a self-hosted Redlib.
+Reddit blocks scripted requests. Without setup, Reddit links fall back to RSS feeds, which allow about one page a minute and carry only some comments. For threaded comments with more metadata, point `LLM_REDDIT_URL` at a self-hosted Redlib.
 
 Upstream [Redlib](https://github.com/redlib-org/redlib) can't read Reddit as of December 2026, release and `main` alike. Use [Nachtalb's fork](https://github.com/Nachtalb/redlib), which uses Reddit's newer API. The build needs `cmake` (for example, `uv tool install cmake`):
 
@@ -245,11 +245,13 @@ The GUI uses the same engine as `llm chat` (models, web search, Reddit, the date
 - **Thinking** appears as a collapsible block with its duration. Click a block to toggle it, or use the _Thinking_ button or <kbd>Alt</kbd>+<kbd>T</kbd> to toggle all of them.
 - **Markdown** is rendered as it streams and sanitised before display, because model output can include text from fetched pages. Images and inline styles are stripped.
 - **Replies keep running** when you switch to another chat, and the sidebar marks busy chats. _Stop_ cancels a reply. Closing the tab also cancels it, after about 15 seconds. Either way, the text that had already arrived is kept.
+- **New objective** starts the next request with fresh model history and research notes. Leave it unchecked for follow-ups. Earlier turns stay in the transcript.
+- **Saved observations** shows the exact text returned to the model, including worker reads. Click a reference in the answer to visit its source or expand this panel to check the saved version. An incomplete turn with observations offers **Prepare follow-up**, which fills the composer for review. Sending starts a new budget.
 - **Settings** apply per chat. With a provider selected, enter its full local model ID, including any slashes. Use Auto / alias for an alias or a complete provider/model spec. The dialog shows the destination before saving.
 - **Temperature** is disabled for direct Moonshot [Kimi K3](https://platform.kimi.ai/docs/guide/kimi-k3-quickstart) and [K3.1 Pro](https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart) requests. The client omits fixed sampling parameters even for older chats. The Thinking button changes display only.
 - **Cost:** for Moonshot, the header shows the chat's cost so far and the account balance. These figures are inferred from balance readings, so read the limitations in [docs/cost-tracking.md](docs/cost-tracking.md) before relying on them.
 
-Each chat is saved as one append-only JSON Lines file. Cancelled, failed and truncated replies keep their partial text and show a warning even after reload. A crash can lose the current unsaved round. A prompt without its closing record is marked interrupted. Older chats have no recorded outcomes.
+Each chat is saved as one append-only JSON Lines file. Cancelled, failed and truncated replies keep their partial text and show a warning even after reload. A crash can lose the current unsaved round. Completed tools survive a partially written batch. Missing outcomes are labelled unknown. A prompt without its closing record is marked interrupted. Older chats have no recorded outcomes.
 
 The GUI listens on `127.0.0.1` only. The link `llm gui` prints carries a random token that changes on each launch. Requests without the token, from another origin, or for another hostname are refused. That protects you from other websites, but not from other processes on your machine.
 
@@ -356,6 +358,7 @@ Aliases appear at the top of the picker. Custom providers behave exactly like th
 
 ## More
 
-- [docs/web-access.md](docs/web-access.md): how the web tool loop, research notes and sub-agents work
+- [docs/web-access.md](docs/web-access.md) explains the tool loop, research notes and sub-agents
+- [Research recovery and scheduling](docs/research-workspace.md) covers evidence IDs, budgets, and the scripted worker comparison
 - [docs/cost-tracking.md](docs/cost-tracking.md): how the GUI's cost meter works, and its limits
 - [docs/development.md](docs/development.md): checks to run, and using `llm` as a Python library

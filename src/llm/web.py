@@ -240,7 +240,7 @@ class Result:
     snippet: str = ""
 
     def render(self, index: int) -> str:
-        head = f"[{index}] {self.title}\n    {self.url}"
+        head = f"[{index}] {self.title[:300]}\n    {self.url}"
         return f"{head}\n    {self.snippet[:500]}" if self.snippet else head
 
 
@@ -1319,9 +1319,16 @@ def render(results: list[Result]) -> str:
     """Format results for a tool message."""
     if not results:
         return "No results."
-    return "\n\n".join(
-        result.render(index) for index, result in enumerate(results, start=1)
-    )
+    rows = []
+    seen: dict[str, int] = {}
+    for rank, result in enumerate(results, start=1):
+        key = normalize_url(result.url)
+        if key in seen:
+            rows.append(f"[{rank}] Same destination as [{seen[key]}].")
+        else:
+            rows.append(result.render(rank))
+            seen[key] = rank
+    return "\n\n".join(rows)
 
 
 def dumps(results: list[Result]) -> str:

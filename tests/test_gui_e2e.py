@@ -301,3 +301,47 @@ def test_safari_smoke_chat_and_settings(
             )
         finally:
             driver.quit()
+
+
+def test_webkit_research_restart_and_fresh_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from conftest import tool_call_chunks
+
+    from llm import web
+
+    monkeypatch.setattr(web, "read", lambda _url: "saved notice <b>plain text</b>")
+    rounds = [
+        tool_call_chunks("fetch_url", '{"url":"https://archive.example"}'),
+        [text_chunk("checked")],
+        [text_chunk("fresh answer")],
+    ]
+    with (
+        _serve_gui(monkeypatch, tmp_path, rounds) as (base, token, client),
+        sync_playwright() as pw,
+    ):
+        browser = pw.webkit.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.goto(f"{base}/?token={token}")
+            expect(page.locator("#model-label")).to_have_text("fake/fake-1")
+            page.locator("#web-toggle").click()
+            page.locator("#prompt").fill("original objective")
+            page.locator("#send").click()
+            expect(page.locator(".evidence")).to_be_visible()
+            page.locator(".evidence > summary").click()
+            page.locator(".evidence details summary").click()
+            expect(page.locator(".evidence .body")).to_contain_text("<b>plain text</b>")
+            page.locator("#fresh").check()
+            page.locator("#prompt").fill("unrelated")
+            page.locator("#send").click()
+            expect(page.locator(".answer").last).to_contain_text("fresh answer")
+            assert "original objective" not in str(
+                client.completions.calls[-1]["messages"]
+            )
+            expect(page.locator("#fresh")).not_to_be_checked()
+            page.reload()
+            page.locator("#chat-list button").first.click()
+            expect(page.locator(".evidence")).to_be_visible()
+        finally:
+            browser.close()

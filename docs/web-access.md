@@ -3,7 +3,7 @@
 How `--web` (and `/web`) behaves in detail. For setup and commands, see the
 [README](../README.md#web-access).
 
-Models have no network. What they _can_ do is ask for a tool call in a structured form. The client runs the tool and feeds the output back. The tools are `web_search`, `fetch_url`, `find_in_page` and `record`, plus `delegate` when sub-agents are enabled.
+Models have no network. What they _can_ do is ask for a tool call in a structured form. The client runs the tool and feeds the output back. The tools are `web_search`, `fetch_url`, `find_in_page`, `inspect` and `record`, plus `delegate` when sub-agents are enabled.
 
 ## Reading pages
 
@@ -46,7 +46,7 @@ Models drift over a long run, so the loop works around the usual ways they go wr
 - **Damaged arguments** are repaired: fenced, wrapped in prose, with trailing commas, single-quoted, or JSON inside a string. A tool name like `functions.fetch_url` is matched to `fetch_url`. Errors that can't be repaired show the tool's parameters and an example call. An unknown tool name gets a suggestion of the closest real one.
 - **No progress.** After three failed calls in a row, the next system message tells the model to change approach or move on.
 - **Searching without reading.** After 8 searches in a row (`SEARCH_STREAK` in `src/llm/tools.py`) with no page read, page search or note in between, the next system message tells the model to read the most promising result it has or answer. A repeated call answered from memory doesn't count either way. Each sub-agent keeps its own count.
-- **Fading instructions.** Every eight calls (`REMIND_EVERY`), the next system message restates the few rules that matter most, near the end of the context where the model is looking.
+- **Fading instructions.** Every eight calls (`REMIND_EVERY`), the next system message restates the few rules that matter most, in the system controls.
 
 A turn where any of this happened ends with a count, for example `harness: 1 no-progress warning`, so you can see how much a model leaned on it. `session.last_events` holds the same counts.
 
@@ -56,34 +56,19 @@ Old tool results are shortened in what's sent to the model. Counting back from t
 
 ## Research notes
 
-Research notes are how findings outlive the pages. With `record`, the model first lists the items a question needs covered (every restaurant a thread names, say, several at once). It then records what it finds about each item, where it found it, and the item's status: to do, in progress, done or dead end. The model sees notes alongside the latest tool observation in a JSON envelope. Both fields are labelled untrusted. Harness reminders stay in the system message. This separation reduces ambiguity but cannot guarantee resistance to malicious page instructions. That keeps them in view on every round and in the final answer, and they carry over to follow-up questions:
+Each objective has an ordered work list. Use `record(items=[...])` to open several branches or `record(item=..., finding=..., support=...)` to add a finding. The model sees a bounded preview with work IDs, status, disputed items and next actions. It can page through the full list with `inspect(ref="index")` and retrieve an item or passage by ID. Recorded quotes must appear in the referenced passage. A search snippet can guide the next read but cannot support a recorded quote.
 
-```text
-[Your research notes, from your record calls: 4 items (1 to do, 1 in progress, 1 done, 1 dead end).
-- Via Carota [done]
-  - Cacio e pepe and the eggplant are vegetarian. (https://viacarota.com/menu)
-- Rubirosa [in progress]
-- L'Artusi [dead end]
-  - Own site and Yelp both block fetches; no menu found elsewhere.
-- Lilia [to do]
-Still to do: Rubirosa, Lilia.]
-```
-
-Nothing extra is stored. The notes are rebuilt from the `record` calls in the conversation, so they survive reopening a chat in the GUI, `/web` and `/model`, and `/clear` empties them. `/save` puts them at the end of the transcript. Past about 8,000 characters (`NOTES_CHARS` in `src/llm/ledger.py`), finished items show only their latest finding.
+Use **New objective** in the GUI to start a separate investigation within the same transcript. By default a follow-up continues the active one. [Research recovery and scheduling](research-workspace.md) describes the saved data, evidence checks and limitations.
 
 ## Sub-agents
 
-For many independent items that each need several calls, the model can hand an item to `delegate(task, item?)`. Each delegated task runs as a sub-agent: a fresh session on the same model, with the same tools and an empty history. It researches the one task and replies with a short report that ends in a status. The parent sees only the report, so its context grows by a paragraph per item rather than by every page each item took.
+The parent can call `delegate(task, item?)` for independent items. The default research toolbox passes the original request, latest prompt, assignment, allowance and a relevant notes excerpt when available. The worker gets a fresh model context, can read shared pages and cannot delegate further. Its work status and citations are checked separately. The parent can inspect worker observations even if the worker failed.
 
-- Delegations in one reply run at the same time, at most four at once (`MAX_PARALLEL` in `src/llm/delegate.py`). Their tool calls show up prefixed with the item (`[Via Carota] fetch_url(…)`).
-- Sub-agents share the parent's page cache and its memory of failed calls and blocking sites. They can't delegate further.
-- When `item` is named, the report's status and summary go straight into the notes.
-- How many sub-agents a turn may start depends on its depth (`max_delegates` on `ChatSession`; 0 turns delegating off, as Quick does). Each gets a soft limit of 12 tool calls (`DELEGATE_SOFT_BUDGET`) and a hard limit of 20 (`delegate_budget`), and isn't told the chat's depth. Their tokens and harness counts are added to the turn's.
-- Stopping a turn tells running sub-agents to stop at their next step.
+A batch runs at most four workers concurrently. After dispatch costs, the remaining tool allowance less a parent reserve is divided across assignments. Each worker can spend at most 20 calls. Completed workers release unused allowance. Stop is cooperative and a worker wave has a 180-second waiting limit. A timed-out request may still incur provider charges.
 
 ## Reddit
 
-Reddit turns away scripted requests with a JavaScript challenge, a login wall or a 403, so Reddit links take their own route. With `LLM_REDDIT_URL` pointing at a self-hosted [Redlib](https://github.com/Nachtalb/redlib) (Nachtalb's maintained fork; upstream is currently broken), threads come back in full as a comment tree, 25,000 characters at a time. Without it, or if Redlib is down, they fall back to Reddit's RSS feeds. The feeds allow about one page a minute and carry only some comments.
+Reddit turns away scripted requests with a JavaScript challenge, a login wall or a 403, so Reddit links take their own route. With `LLM_REDDIT_URL` pointing at a self-hosted [Redlib](https://github.com/Nachtalb/redlib) (Nachtalb's maintained fork; upstream is currently broken), threads come back as a potentially partial comment tree, 25,000 characters at a time. Without it, or if Redlib is down, they fall back to Reddit's RSS feeds. The feeds allow about one page a minute and carry only some comments.
 
 Redlib gets automatic startup when `LLM_REDDIT_URL` meets all of these conditions:
 

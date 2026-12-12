@@ -426,3 +426,18 @@ def test_matched_read_schedules(monkeypatch: Any) -> None:
         sys.stdout.write(
             f"{mode} {duration * 1000:.1f} ms {requests} requests peak {peak}\n"
         )
+
+
+def test_worker_rejects_foreign_snapshot_and_duplicate_owner() -> None:
+    router = Router(
+        [_delegations(("first", "A"), ("second", "a")), [text_chunk("limits")]],
+        _report("Claim [S0123456789abcdef]\nStatus: done"),
+    )
+    session = _session(router, tools=web_toolbox())
+    session.send("only public material")
+    assert len(router.child_requests) == 1
+    task = json.loads(router.child_requests[0]["messages"][1]["content"])
+    assert task["objective"] == ["only public material"]
+    assert "in_progress" in _tool_results(session)["d0"]
+    assert "already assigned" in _tool_results(session)["d1"]
+    assert Ledger.from_messages(session.messages).status_of("A") == "in_progress"

@@ -500,6 +500,13 @@ class ChatSession:
             return ""
         notes = ledger.Ledger.from_messages(self.messages)
         index = notes.inspect()[:2200]
+        failures = [
+            m.content.splitlines()[0][:240]
+            for m in ledger.scoped(self.messages)
+            if m.role == "tool" and m.content.startswith("Error:")
+        ]
+        if failures:
+            index += "\n\nRecent failed routes\n" + "\n".join(failures[-5:])
         if not index:
             return ""
         text = (

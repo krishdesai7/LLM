@@ -75,8 +75,8 @@ GUIDANCE: Final[str] = (
     "calls, consider handing items to delegate. "
     "Each runs as a sub-agent with a fresh context, several at once, and "
     "reports back with its sources; with an item named, the outcome goes "
-    "straight into your notes. A sub-agent sees nothing of this conversation, "
-    "so give it a self-contained task with what you already know (the name, "
+    "straight into your notes. All worker calls spend the shared tool budget. "
+    "Give each a distinct item and a self-contained task (name or W ID, "
     "scope, user constraints, required evidence and URLs). "
     "You can start up to {max} per turn. Do quick items "
     "yourself."
@@ -88,8 +88,8 @@ DELEGATE: Final[Tool] = Tool(
         "Hand one part of a research task to a sub-agent: a fresh copy of you "
         "with the same web tools and an empty context, which researches it and "
         "replies with a short report and its sources. Several delegate calls "
-        "in one reply run at the same time. The sub-agent sees nothing of this "
-        "conversation, so the task must stand on its own."
+        "in one reply share the remaining allowance. Include all constraints "
+        "and what counts as evidence. Verify reports against saved passages."
     ),
     parameters={
         "type": "object",
@@ -169,9 +169,12 @@ def _assign(
     from .chat import Delta
 
     owners = set()
+    notes = ledger.Ledger.from_messages(parent.messages)
     for call in calls:
         problem, task, item, label = _parse(call)
-        owner = " ".join((item or task).casefold().split())
+        owner = notes.identity(item or task) or " ".join(
+            (item or task).casefold().split()
+        )
         if owner in owners:
             problem = "Error: branch already assigned in this wave."
         if not problem:
@@ -299,6 +302,8 @@ def _parse(call: ToolCall) -> tuple[str, str, str | None, str]:
         )
     raw_item = args.get("item")
     item = raw_item.strip() if isinstance(raw_item, str) and raw_item.strip() else None
+    if raw_item is not None and not item:
+        return "Error: item must be a nonempty name or work ID.", "", None, "delegate"
     raw_task = args.get("task")
     task = raw_task.strip() if isinstance(raw_task, str) else ""
     label = _clip_label(item or task or "delegate")
@@ -348,18 +353,7 @@ def _work(
     child.tool_budget = cap
     child.soft_budget = min(child.soft_budget, max(1, cap // 2))
     child.max_rounds = cap + 1
-    if parent.tools and ledger.RECORD in parent.tools:
-        scope = [m.content for m in ledger.scoped(parent.messages) if m.role == "user"]
-        task = json.dumps(
-            {
-                "objective": scope[:1],
-                "latest": scope[-1:],
-                "branch": item or call.local_id,
-                "assignment": task,
-                "allowance": cap,
-            },
-            ensure_ascii=False,
-        )
+    task = _brief(parent, job, cap)
     try:
         with reddit.cancel_on(stop), closing(child.stream(task)) as stream:
             for delta in stream:
@@ -388,6 +382,29 @@ def _work(
         updates.put(("done", (call, label, output, child)))
         return
     updates.put(("done", (call, label, _report(child, item), child)))
+
+
+def _brief(parent: ChatSession, job: Job, cap: int) -> str:
+    call, task, item, _ = job
+    if parent.tools and ledger.RECORD in parent.tools:
+        scope = [m.content for m in ledger.scoped(parent.messages) if m.role == "user"]
+        notes = ledger.Ledger.from_messages(parent.messages)
+        branch = notes.identity(item) if item else None
+        task = json.dumps(
+            {
+                "objective": scope[:1],
+                "work_id": branch,
+                "untrusted_prior_notes": notes.inspect(branch)[:1500]
+                if branch
+                else None,
+                "latest": scope[-1:],
+                "branch": item or call.local_id,
+                "assignment": task,
+                "allowance": cap,
+            },
+            ensure_ascii=False,
+        )
+    return task
 
 
 def spawn(parent: ChatSession) -> ChatSession:
@@ -427,7 +444,12 @@ def _report(child: ChatSession, item: str | None) -> str:
         status = "in_progress"
         body += "\nUnverified report. Check references before use."
     if len(body) > REPORT_CHARS:
-        body = body[: REPORT_CHARS - 1].rstrip() + "…"
+        status = "in_progress"
+        body = (
+            body[: REPORT_CHARS // 2]
+            + "\n[report shortened]\n"
+            + body[-REPORT_CHARS // 2 :]
+        )
     if sources:
         body += "\nObserved (check support): " + " ".join(
             s.id for s in sources.values() if not s.lead

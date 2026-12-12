@@ -790,6 +790,8 @@ def record_tool(notes: ledger.Ledger | None = None) -> Tool:
             "far along it is. Your notes are shown back to you after every "
             "tool result. Update by W ID, reopen with todo, distinguish "
             "names with qualifier. "
+            "Use merge_from to copy findings and close the old item, or "
+            "split_from to open a new branch. Both take W IDs. "
             "Support and opposes take S IDs. Use exact quotes. Previews are "
             "shortened. Recording an item again updates it."
         ),

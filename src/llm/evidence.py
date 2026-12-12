@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
     from .chat import ToolCall
 
-CITE = re.compile(r"\[(S[0-9a-fA-F]{1,32})\](?!\()")
+CITE = re.compile(r"\[(S(?:[0-9a-fA-F]{16}|[0-9]+))\](?!\()")
 READS = ("fetch_url", "find_in_page", "web_search")
 
 

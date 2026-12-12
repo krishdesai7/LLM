@@ -165,3 +165,22 @@ def test_idempotent_append_and_unfinished_worker(tmp_path: Path) -> None:
     assert len(saved) == 3
     assert "unknown" in saved[-1].content
     assert ledger.Ledger.from_messages(saved).status_of("A") == "in_progress"
+
+
+def test_scoped_identity_and_explicit_consolidation() -> None:
+    notes = ledger.Ledger()
+    notes.apply(
+        {"item": "name", "qualifier": "2025", "alias": "old", "finding": "early"}
+    )
+    notes.apply({"item": "name", "qualifier": "2026", "finding": "late"})
+    assert notes.identity("old") == "W1"
+    assert notes.identity("name (2026)") == "W2"
+    with pytest.raises(ValueError, match="alias"):
+        notes.apply({"item": "W2", "alias": "old"})
+    notes.apply({"item": "W2", "merge_from": "W1"})
+    assert "early" in notes.inspect("W2")
+    assert "late" in notes.inspect("W2")
+    assert "early" in notes.inspect("W1")
+    notes.apply({"item": "exception", "split_from": "W2"})
+    assert notes.status_of("W2") == "in_progress"
+    assert "W2" in notes.inspect("W3")

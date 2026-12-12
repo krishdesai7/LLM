@@ -150,6 +150,8 @@ DETAILS = {
     "quote",
     "parent",
     "supersedes",
+    "merge_from",
+    "split_from",
 }
 
 
@@ -182,12 +184,18 @@ class Ledger:
                 if tool == RECORD:
                     ledger.apply(args)
                 elif isinstance(args.get("item"), str):
-                    ledger._assignment(args, result)
+                    ledger._assignment(args, result, call.local_id)
             except ValueError:
                 continue
         return ledger
 
-    def _assignment(self, args: dict[str, Any], result: str) -> None:
+    def identity(self, name: str) -> str | None:
+        entry = self._entries.get(self._lookup(name))
+        return entry.identity if entry else None
+
+    def _assignment(self, args: dict[str, Any], result: str, owner: str) -> None:
+        if result.startswith("Error: branch already assigned"):
+            return
         if result.startswith("Error:"):
             self.apply(
                 {
@@ -198,7 +206,19 @@ class Ledger:
                 }
             )
         else:
-            self.apply(_from_report(args["item"], result))
+            report_args = _from_report(args["item"], result)
+            refs = evidence.CITE.findall(report_args["finding"])
+            if refs and all(
+                ref in self.sources
+                and self.sources[ref].worker == owner
+                and not self.sources[ref].lead
+                for ref in refs
+            ):
+                report_args["support"] = refs[0]
+            elif refs:
+                report_args["status"] = "in_progress"
+                report_args["blocker"] = "Worker referenced an unavailable passage."
+            self.apply(report_args)
 
     def names(self) -> list[str]:
         return [entry.name for entry in self._entries.values()]
@@ -283,6 +303,7 @@ class Ledger:
         names, item, status, finding, source = _validate_args(args)
         fields = self._details(args)
         item = self._identify(item, fields)
+        other = self._relation(item, fields)
         added = [name for name in names if self._entry(name)]
         parts: list[str] = []
         if names:
@@ -291,6 +312,8 @@ class Ledger:
             self._entry(item)
             entry = self._entries[self._lookup(item)]
             entry.attributes.update(fields)
+            if other:
+                self._link(entry, other, fields)
             if alias := fields.get("alias"):
                 self._ids.setdefault(_key(alias), _key(entry.name))
             if status:
@@ -308,12 +331,38 @@ class Ledger:
                 parts.append(f"finding preview shortened to {FINDING_CHARS} characters")
         return "Recorded: " + "; ".join(parts) + "."
 
+    def _relation(self, item: str, fields: dict[str, str]) -> _Entry | None:
+        source = fields.get("merge_from") or fields.get("split_from")
+        if not source:
+            return None
+        other = self._entries.get(self._lookup(source))
+        if other is None or other is self._entries.get(self._lookup(item)):
+            raise ValueError("choose a distinct existing work item")
+        if fields.get("split_from") and (
+            self.identity(item) or fields.get("merge_from")
+        ):
+            raise ValueError("split into a new, separately named item")
+        return other
+
+    def _link(self, entry: _Entry, other: _Entry, fields: dict[str, str]) -> None:
+        if fields.get("merge_from"):
+            other.attributes["merged_into"] = entry.identity
+            other.status = "done"
+            entry.findings.extend(n for n in other.findings if n not in entry.findings)
+            if other.attributes.get("evidence") == "disputed":
+                entry.attributes["evidence"] = "disputed"
+        else:
+            entry.attributes["parent"] = other.identity
+            other.status = "in_progress"
+
     def _identify(self, item: str, fields: dict[str, str]) -> str:
         if fields and not item:
             raise ValueError("details need an item")
         if fields.get("qualifier"):
             item = f"{item} ({fields['qualifier']})"
         if alias := fields.get("alias"):
+            if re.fullmatch(r"W\d+", alias, re.IGNORECASE):
+                raise ValueError("work IDs cannot be aliases")
             owner = self._lookup(alias)
             if owner in self._entries and owner != self._lookup(item):
                 raise ValueError("alias already belongs to another item")
