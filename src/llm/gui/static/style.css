@@ -587,6 +587,24 @@ button:hover {
 	padding: 0.3rem 0.7rem;
 	color: var(--ink-2);
 }
+/* The depth dropdown, dressed as a chip with a caret. */
+select.chip {
+	appearance: none;
+	padding-right: 1.6rem;
+	background: transparent
+		linear-gradient(45deg, transparent 50%, currentColor 50%) no-repeat
+		calc(100% - 0.85rem) 55% / 0.3rem 0.3rem;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-sm);
+	cursor: pointer;
+	transition:
+		color 0.2s ease,
+		border-color 0.2s ease;
+}
+select.chip:hover {
+	color: var(--link-hover);
+	border-color: var(--link-hover);
+}
 #web-toggle::before {
 	content: "";
 	display: inline-block;
@@ -740,6 +758,41 @@ details.think .body {
 	color: var(--muted);
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
+}
+
+/* Thinking off: each turn shows its answer and one line for the work behind it. */
+.quiet .turn:not(.open) > :is(details.think, .tool, .answer.interim) {
+	display: none;
+}
+.column:not(.quiet) .turn > .work {
+	display: none;
+}
+.turn > .work {
+	display: block;
+	margin: 0 0 0.9rem;
+	padding: 0;
+	border: 0;
+	font: 400 var(--fs-14) var(--caps);
+	letter-spacing: var(--caps-track-small);
+	font-variant-numeric: lining-nums;
+	color: var(--muted);
+}
+.turn > .work:hover {
+	color: var(--link-hover);
+}
+.turn > .work::before {
+	content: "▸";
+	display: inline-block;
+	width: 1.1em;
+	font-family: var(--serif);
+	color: var(--terracotta);
+}
+.turn > .work[aria-expanded="true"]::before {
+	content: "▾";
+}
+#thinking-toggle[aria-pressed="true"] {
+	color: var(--terracotta);
+	border-color: color-mix(in srgb, var(--terracotta) 45%, transparent);
 }
 
 .tool {

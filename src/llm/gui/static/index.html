@@ -29,9 +29,9 @@
           <span class="cost" id="cost" hidden></span>
           <button type="button" class="chip" id="web-toggle" aria-pressed="false"
             title="Let the model search the web"></button>
-          <button type="button" class="chip" id="depth-toggle" hidden></button>
-          <button type="button" class="chip" id="thinking-toggle"
-            title="Expand or collapse all thinking (Alt+T)">Thinking</button>
+          <select class="chip" id="depth-toggle" aria-label="Research depth" hidden></select>
+          <button type="button" class="chip" id="thinking-toggle" aria-pressed="false"
+            title="Show or hide thinking, tool calls and narration (Alt+T)">Thinking</button>
           <button type="button" class="chip" id="settings-open"
             title="Model, system prompt, temperature">Settings</button>
           <button type="button" class="theme-toggle" id="theme-toggle" title="Light or dark"
@@ -70,8 +70,9 @@
         </div>
         <div>
           <label for="set-model">Model</label>
-          <input id="set-model" list="model-options" autocomplete="off">
-          <datalist id="model-options"></datalist>
+          <select id="set-model"></select>
+          <!-- only for providers that can't list their models (no key, or offline) -->
+          <input id="set-model-typed" autocomplete="off" aria-label="Model" hidden>
         </div>
       </div>
       <label for="set-system">System prompt</label>

@@ -39,8 +39,8 @@ const els = {
   dialog: $("settings"),
   form: $("settings-form"),
   provider: $("set-provider"),
-  modelInput: $("set-model"),
-  modelOptions: $("model-options"),
+  modelSelect: $("set-model"),
+  modelTyped: $("set-model-typed"),
   system: $("set-system"),
   temperature: $("set-temperature"),
   problem: $("set-problem"),
@@ -57,7 +57,16 @@ const state = {
   abort: null, // AbortController of the stream shown in this page
   sending: false, // a prompt is being sent but its stream hasn't started
   armed: null, // chat id whose delete button has been clicked once
+  costUntil: 0, // keep reading the balance until then (ms): billing lands minutes late
+  showWork: loadShowWork(), // Thinking on: thinking, tool calls and narration all shown
 };
+
+function loadShowWork() {
+  try { return localStorage.getItem("showWork") === "1"; } catch { return false; }
+}
+
+// Moonshot's balance drops minutes after a reply; keep asking this long after one.
+const COST_WATCH_MS = 15 * 60 * 1000;
 
 // -- markdown ---------------------------------------------------------------------
 
@@ -196,10 +205,34 @@ function keepingPinned(change) {
 class Turn {
   constructor(parent) {
     this.root = el("div", "turn");
+    // With Thinking off, the one line standing in for this turn's work.
+    this.work = el("button", "work");
+    this.work.type = "button";
+    this.work.hidden = true;
+    this.work.addEventListener("click", () => {
+      this.root.classList.toggle("open");
+      this.updateWork();
+    });
+    this.root.append(this.work);
     parent.append(this.root);
     this.think = null; // the thinking block still receiving text
     this.answer = null; // the answer segment still receiving text
     this.tool = null; // the last tool row, awaiting its result
+    this.calls = 0;
+    this.running = true;
+  }
+
+  // Text followed by more work was narration ("Let me check…"), not the answer.
+  markInterim() {
+    for (const answer of this.root.querySelectorAll(".answer:not(.interim)")) answer.classList.add("interim");
+  }
+
+  updateWork() {
+    const open = this.root.classList.contains("open");
+    const steps = this.calls ? `${this.calls} tool call${this.calls === 1 ? "" : "s"}` : "thinking";
+    this.work.hidden = !this.calls && !this.root.querySelector("details.think");
+    this.work.textContent = open ? `Hide the work · ${steps}` : `${this.running ? "Working" : "Show the work"} · ${steps}`;
+    this.work.setAttribute("aria-expanded", String(open));
   }
 
   handle(event) {
@@ -219,6 +252,7 @@ class Turn {
   reasoning(text) {
     this.closeAnswer();
     if (!this.think) {
+      this.markInterim();
       const details = el("details", "think");
       details.open = true;
       const summary = el("summary", "", "Thinking…");
@@ -226,6 +260,7 @@ class Turn {
       details.append(summary, body);
       this.root.append(details);
       this.think = { details, summary, body, started: performance.now() };
+      this.updateWork();
     }
     this.think.body.textContent += text;
   }
@@ -235,7 +270,7 @@ class Turn {
     if (!think) return;
     const took = (performance.now() - think.started) / 1000;
     think.summary.textContent = `Thinking · ${seconds(took)}`;
-    think.details.open = false; // the answer is what you came for
+    think.details.open = state.showWork; // otherwise the answer is what you came for
     this.think = null;
   }
 
@@ -265,9 +300,12 @@ class Turn {
   toolCall(text) {
     this.closeThinking();
     this.closeAnswer();
+    this.markInterim();
     const row = el("div", "tool", text);
     this.root.append(row);
     this.tool = row;
+    this.calls += 1;
+    this.updateWork();
     return row;
   }
 
@@ -285,11 +323,15 @@ class Turn {
   finish() {
     this.closeThinking();
     this.closeAnswer();
+    this.running = false;
+    this.updateWork();
   }
 
   // For chats loaded from disk.
   addThinking(text, took) {
+    this.markInterim();
     const details = el("details", "think");
+    details.open = state.showWork;
     details.append(el("summary", "", took ? `Thinking · ${seconds(took)}` : "Thinking"), el("div", "body", text));
     this.root.append(details);
   }
@@ -318,10 +360,12 @@ function renderMessages(messages) {
     } else if (message.role === "assistant") {
       turn ??= new Turn(els.column);
       if (message.reasoning) turn.addThinking(message.reasoning, message.reasoning_seconds);
+      if (message.content) turn.addAnswer(message.content); // streamed before its calls
       for (const call of message.tool_calls) {
         calls.set(call.id, turn.toolCall(`${call.name}(${compact(call.arguments)})`));
       }
-      if (message.content) turn.addAnswer(message.content);
+      turn.running = false;
+      turn.updateWork();
     } else if (message.role === "tool") {
       const row = calls.get(message.tool_call_id);
       if (row) row.append(el("span", "result", `↳ ${describeResult(message.content)}`));
@@ -391,7 +435,7 @@ async function follow(path, body, { accepted = null, rejected = null } = {}) {
       refreshChats();
       if (currentSettings().web) refreshReddit(); // a Reddit link may have started or lost it
       refreshCost();
-      setTimeout(refreshCost, 20000); // billing can land a little after the reply
+      state.costUntil = Date.now() + COST_WATCH_MS;
     }
   }
   return null;
@@ -425,6 +469,7 @@ async function openChat(id) {
   updateHeader();
   renderSidebar();
   refreshCost();
+  state.costUntil = Date.now() + COST_WATCH_MS; // late billing from before a restart
 
   let messages = chat.messages;
   if (chat.running) {
@@ -601,12 +646,20 @@ function updateHeader() {
   els.web.setAttribute("aria-pressed", String(Boolean(settings.web)));
   els.web.title = [`Web search ${settings.web ? "on" : "off"}`, state.info?.backend, state.reddit?.message].filter(Boolean).join("\n");
   // Depth only matters while the model has tools.
-  const depth = state.info?.depths?.find((d) => d.name === settings.depth) ?? state.info?.depths?.[1];
+  const depths = state.info?.depths ?? [];
+  const depth = depths.find((d) => d.name === settings.depth) ?? depths[1];
   els.depth.hidden = !settings.web || !depth;
   if (depth) {
-    const name = depth.name[0].toUpperCase() + depth.name.slice(1);
-    els.depth.textContent = `Depth: ${name}`;
-    els.depth.title = `${name}: aims for ${depth.soft} tool calls, at most ${depth.hard}. Click to change.`;
+    if (els.depth.options.length !== depths.length) {
+      els.depth.replaceChildren(...depths.map((d) => {
+        const option = el("option", "", `Depth: ${capitalised(d.name)}`);
+        option.value = d.name;
+        option.title = describeDepth(d);
+        return option;
+      }));
+    }
+    els.depth.value = depth.name;
+    els.depth.title = describeDepth(depth);
   }
   const eyebrow = els.column.querySelector(".empty .eyebrow");
   if (eyebrow) eyebrow.textContent = settings.model || "No model chosen";
@@ -679,15 +732,15 @@ function money(amount, currency) {
   return symbol + amount.toFixed(amount < 1 ? 4 : 2);
 }
 
-// Quick → Normal → Research → Quick, in the server's order.
-async function cycleDepth() {
-  const names = (state.info?.depths ?? []).map((d) => d.name);
-  if (!names.length) return;
-  const next = names[(names.indexOf(currentSettings().depth ?? "normal") + 1) % names.length];
+const capitalised = (name) => name[0].toUpperCase() + name.slice(1);
+const describeDepth = (d) => `${capitalised(d.name)}: aims for ${d.soft} tool calls, at most ${d.hard}`;
+
+async function chooseDepth() {
   try {
-    await changeSettings({ ...currentSettings(), depth: next });
+    await changeSettings({ ...currentSettings(), depth: els.depth.value });
   } catch (error) {
     flash(error.message);
+    updateHeader(); // show the depth that is still in force
   }
 }
 
@@ -700,10 +753,23 @@ async function toggleWeb() {
   }
 }
 
+// Thinking on shows every turn's work with its thinking open; off leaves the
+// answers and one "Show the work" line per turn.
+function applyShowWork() {
+  els.column.classList.toggle("quiet", !state.showWork);
+  els.thinking.setAttribute("aria-pressed", String(state.showWork));
+}
+
 function toggleAllThinking() {
-  const blocks = [...els.column.querySelectorAll("details.think")];
-  const anyOpen = blocks.some((block) => block.open);
-  for (const block of blocks) block.open = !anyOpen;
+  state.showWork = !state.showWork;
+  try { localStorage.setItem("showWork", state.showWork ? "1" : "0"); } catch { /* storage blocked */ }
+  for (const turn of els.column.querySelectorAll(".turn.open")) turn.classList.remove("open");
+  for (const block of els.column.querySelectorAll("details.think")) block.open = state.showWork;
+  for (const work of els.column.querySelectorAll(".turn > .work")) {
+    work.textContent = work.textContent.replace(/^Hide the work/, "Show the work");
+    work.setAttribute("aria-expanded", "false");
+  }
+  applyShowWork();
 }
 
 function openSettings(problem) {
@@ -718,31 +784,45 @@ function openSettings(problem) {
     }),
   );
   els.provider.value = known ? head : (state.info.providers.find((p) => p.ready)?.name ?? "");
-  els.modelInput.value = known ? rest.join("/") : settings.model;
+  const current = known ? rest.join("/") : settings.model;
   els.system.value = settings.system ?? "";
   els.temperature.value = settings.temperature ?? "";
   els.problem.hidden = !problem;
   els.problem.textContent = problem ?? "";
-  loadModelOptions();
+  loadModelOptions(current);
   els.dialog.showModal();
 }
 
-async function loadModelOptions() {
+// A plain dropdown of the provider's models. A text box stands in only when the
+// provider can't list them (no key, or the request failed).
+async function loadModelOptions(current = "") {
   const provider = els.provider.value;
-  els.modelOptions.replaceChildren();
+  showModelChoice([], current);
   if (!provider) return;
+  let ids = [];
   try {
-    const ids = await getJSON(`/api/models/${encodeURIComponent(provider)}`);
-    if (els.provider.value !== provider) return;
-    els.modelOptions.replaceChildren(...ids.map((id) => { const o = el("option"); o.value = id; return o; }));
+    ids = await getJSON(`/api/models/${encodeURIComponent(provider)}`);
   } catch {
-    // free text still works
+    // the text box it is
   }
+  if (els.provider.value !== provider) return; // changed while loading
+  showModelChoice(ids, current);
+}
+
+function showModelChoice(ids, current) {
+  const listed = ids.length > 0;
+  els.modelSelect.hidden = !listed;
+  els.modelTyped.hidden = listed;
+  els.modelTyped.value = current;
+  // A model the list lacks (an older chat's, say) stays choosable.
+  const names = current && listed && !ids.includes(current) ? [current, ...ids] : ids;
+  els.modelSelect.replaceChildren(...names.map((id) => { const o = el("option", "", id); o.value = id; return o; }));
+  if (listed) els.modelSelect.value = names.includes(current) ? current : names[0];
 }
 
 async function saveSettings(event) {
   event.preventDefault();
-  const typed = els.modelInput.value.trim();
+  const typed = (els.modelSelect.hidden ? els.modelTyped.value : els.modelSelect.value).trim();
   const model = typed.includes("/") || !els.provider.value ? typed : `${els.provider.value}/${typed}`;
   const temperature = els.temperature.value === "" ? null : Number(els.temperature.value);
   const next = { model, system: els.system.value.trim() || null, temperature, web: currentSettings().web, depth: currentSettings().depth };
@@ -799,7 +879,7 @@ els.composer.addEventListener("submit", (event) => { event.preventDefault(); sen
 els.stop.addEventListener("click", stop);
 els.newChat.addEventListener("click", newChat);
 els.web.addEventListener("click", toggleWeb);
-els.depth.addEventListener("click", cycleDepth);
+els.depth.addEventListener("change", chooseDepth);
 els.thinking.addEventListener("click", toggleAllThinking);
 els.settingsOpen.addEventListener("click", () => openSettings());
 els.theme.addEventListener("click", toggleTheme);
@@ -808,7 +888,7 @@ els.column.addEventListener("click", (event) => {
   if (button) copyCode(button);
 });
 els.model.addEventListener("click", () => openSettings());
-els.provider.addEventListener("change", loadModelOptions);
+els.provider.addEventListener("change", () => loadModelOptions());
 els.form.addEventListener("submit", saveSettings);
 els.cancel.addEventListener("click", () => els.dialog.close());
 document.addEventListener("keydown", (event) => {
@@ -827,6 +907,7 @@ function heartbeat() {
 async function start() {
   state.info = await getJSON("/api/state");
   state.draft.model = state.info.default_model ?? "";
+  applyShowWork();
   renderMessages([]);
   updateHeader();
   await refreshChats();
@@ -837,7 +918,10 @@ async function start() {
     if (state.abort || state.chats.some((chat) => chat.running)) refreshChats();
   }, 3000);
   setInterval(() => { if (currentSettings().web) refreshReddit(); }, 30000);
-  setInterval(() => { if (state.abort) refreshCost(); }, 10000); // while a reply runs here
+  // While a reply runs here, and for a while after, in a visible tab.
+  setInterval(() => {
+    if (!document.hidden && (state.abort || Date.now() < state.costUntil)) refreshCost();
+  }, 15000);
   els.prompt.focus();
 }
 

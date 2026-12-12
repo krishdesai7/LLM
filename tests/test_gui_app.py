@@ -494,6 +494,13 @@ def test_root_serves_the_page_and_static_files_are_served(
     assert client.get("/static/index.html").status_code == 200
 
 
+def test_static_files_are_revalidated_so_an_update_shows_at_once(
+    client: TestClient[Litestar],
+) -> None:
+    response = client.get("/static/style.css")
+    assert response.headers["cache-control"] == "no-cache"
+
+
 @pytest.mark.parametrize(
     "path", ["/static/../store.py", "/static/%2e%2e/store.py", "/static/..%2fstore.py"]
 )

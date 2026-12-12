@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from litestar import Litestar, MediaType, Request, Response, delete, get, post, put
-from litestar.datastructures import State
+from litestar.datastructures import CacheControlHeader, State
 from litestar.exceptions import ClientException, HTTPException
 from litestar.middleware import DefineMiddleware
 from litestar.params import FromPath, JSONBody
@@ -136,7 +136,13 @@ def create_app(
     return Litestar(
         [
             *_ROUTES,
-            create_static_files_router(path="/static", directories=[STATIC_DIR]),
+            # no-cache: revalidate by ETag each load, so an updated GUI never
+            # runs new app.js against an old style.css
+            create_static_files_router(
+                path="/static",
+                directories=[STATIC_DIR],
+                cache_control=CacheControlHeader(no_cache=True),
+            ),
         ],
         middleware=[DefineMiddleware(Guard, token=token, port=port)],
         exception_handlers={ChatNotFoundError: _chat_not_found},

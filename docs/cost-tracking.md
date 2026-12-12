@@ -17,8 +17,14 @@ balance going down:
   last is charged to that chat, as a `spent` line in the chat's file. A chat's
   cost is the sum of those lines, so it survives restarts.
 - Readings are taken when a reply starts (settling what the previous chat owes
-  before the new one takes over), when a chat is opened, every 10 s while a
-  reply streams, as soon as it ends, and again 20 s later.
+  before the new one takes over), when a chat is opened, as soon as a reply
+  ends, and every 15 s while a reply streams and for 15 minutes after it ends
+  or the chat is opened, while the tab is visible. Moonshot's balance can take
+  several minutes to reflect a reply, so a figure that stops at the end of the
+  reply would miss most of it.
+- The meter saves its last reading and the chat it charges to in
+  `meter.json` next to the chats, so late billing still reaches the right chat
+  after a restart.
 
 ## Limitations
 
@@ -27,14 +33,16 @@ balance going down:
   to that chat too: a second GUI, `llm chat` in a terminal, another app, or a
   second chat replying concurrently in the same GUI.
 - **Late billing.** Moonshot doesn't document how quickly the balance reflects a
-  request. Charges that land after the last reading are picked up by the next
-  one, which is normally still for the same chat. If you start a reply in a
-  different chat first, the late charge goes to the right chat only if it landed
-  before that reply started; otherwise it goes to the new chat.
-- **Spending outside the GUI is ignored between sessions.** The meter's state
-  lives in memory. The first reading after the GUI starts is only a baseline, so
-  anything spent while the GUI was closed, or after its last reading before it
-  quit, is never charged to a chat.
+  request; it has been seen to take several minutes. Charges that land after the
+  last reading are picked up by the next one, which is normally still for the
+  same chat. If you start a reply in a different chat first, the late charge
+  goes to the right chat only if it landed before that reply started;
+  otherwise it goes to the new chat.
+- **Restarts.** A saved reading under 30 minutes old (`CARRY_OVER` in
+  `llm/gui/meter.py`) is charged from after a restart, so spending elsewhere in
+  that gap (`llm chat` in a terminal, say) is charged to the GUI chat that last
+  replied. An older saved reading is only a baseline: spending while the GUI was
+  closed for longer is never charged to a chat.
 - **Top-ups.** A rise in balance is treated as a top-up and charged to nobody.
   If you top up while a reply is running, that reply's cost up to the top-up
   reading is lost.

@@ -168,3 +168,34 @@ def test_a_deleted_chat_is_not_charged(store: ChatStore) -> None:
     store.delete(chat)
     meter.settle(MOONSHOT)  # must not raise
     meter.settle(MOONSHOT)
+
+
+# -- across restarts ----------------------------------------------------------
+
+
+def test_late_billing_is_charged_after_a_restart(store: ChatStore) -> None:
+    chat = store.create(Settings("moonshot/kimi-k3"))
+    BalanceMeter(store, _Readings(20.0), now=lambda: 1000.0).switch(MOONSHOT, chat)
+    # The GUI restarts before Moonshot bills the reply.
+    restarted = BalanceMeter(store, _Readings(19.5), now=lambda: 1300.0)
+    restarted.settle(MOONSHOT)
+    assert store.load(chat).spent == pytest.approx(0.5)
+
+
+def test_an_old_saved_reading_is_only_a_baseline(store: ChatStore) -> None:
+    chat = store.create(Settings("moonshot/kimi-k3"))
+    BalanceMeter(store, _Readings(20.0), now=lambda: 1000.0).switch(MOONSHOT, chat)
+    # Hours later the drop is more likely other spending (a terminal, another app).
+    later = BalanceMeter(store, _Readings(15.0), now=lambda: 1000.0 + 6 * 3600)
+    later.settle(MOONSHOT)
+    assert store.load(chat).spent == 0
+
+
+def test_an_unreadable_saved_state_is_ignored(store: ChatStore) -> None:
+    chat = store.create(Settings("moonshot/kimi-k3"))
+    store.root.mkdir(parents=True, exist_ok=True)
+    (store.root / "meter.json").write_text("{not json")
+    meter = BalanceMeter(store, _Readings(20.0, 19.0))
+    meter.switch(MOONSHOT, chat)
+    meter.settle(MOONSHOT)
+    assert store.load(chat).spent == pytest.approx(1.0)
