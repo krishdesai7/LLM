@@ -321,6 +321,8 @@ Keep deterministic waiting short and cancellable. A parallel branch may be more 
 
 **D/L · H / M / H.** `web.py:448–475,504–558,968–1082`. The lightweight parser keeps links and preformatted blocks, which is useful. It removes whitespace-only text nodes, lacks cell separators, drops head metadata, retains boilerplate and ignores image-only labels. Two adjacent cells containing 7 and 12 rendered as **712**. Two formatted terms separated by a space rendered as **noeffect**. The historical discussion also contains joined model-name/score text. This can create a plausible false value before the model sees it.
 
+<!-- markdownlint-disable no-space-in-code -->
+
 Find ranks lines by term count plus phrase bonus, keeps eight, then restores source order. It centers a long-line passage on the first matching word, which need not be part of the winning phrase. A line containing `alpha`, 900 repetitions of `gamma `, then `alpha beta` scored for the phrase while the returned window omitted beta. Case folding can change character positions. The offset denotes a passage start, often without a heading, parent comment or preceding negation. There is no way to obtain matches 9–16 except by reading more text or changing the query.
 
 **Change.** Preserve block, table row, header and cell boundaries. Keep title, date candidates, section path, links and stable paragraph identifiers. Retain the original extracted representation beside any main-content filter. Add exact-phrase and next-match options, span-local ranking, small neighboring context and a mapping to original offsets. Preserve source order when needed and describe the order accurately. A simple parser patch plus fixtures may suffice before adding a dependency. Compare exact numeric extraction, quote fidelity, retained caveats and evidence characters per page on structured tables, noisy pages, discussion trees and multilingual fixtures.
@@ -499,7 +501,7 @@ Use an append-only local event stream with periodic compact snapshots. Record fa
 
 For a second tier, use held-out public tasks with human reference answers, then real prompts chosen before viewing the output. [DeepResearch Bench](https://arxiv.org/abs/2506.11763) is a useful source of report-level rubric and citation ideas. Keep this separate from [Deep Research Bench with RetroSearch](https://arxiv.org/abs/2506.06287). They are different projects. Do not treat public leaderboard scores, easy stable facts or an LLM judge's overall preference as sufficient proxy for this workload.
 
-**Primary metrics and denominators**
+#### Primary metrics and denominators
 
 - Define weighted supported coverage as the sum of weights of correctly answered, adequately supported required facets divided by total required weight. Freeze the weights before scoring. Give a required unknowable facet credit for an appropriately justified unresolved disposition, not fabricated specificity. Also report raw factual coverage and justified abstention separately. Penalize unsupported extra claims through precision, since recall alone rewards verbosity.
 - Measure discovery recall against all in-scope entities in bounded worlds, merge/split accuracy, eligible branches attempted and completed, and distribution of effort by priority. On the open web, use pooled discoveries from independent methods plus human supplementation. Label the denominator incomplete. Track newly discovered items during audit rather than claiming true recall.
@@ -560,6 +562,8 @@ Desktop GUI  <---- events, evidence, terminal status ----  Run controller
 | Checkpoint  | Objective revision, event offset, open work, active conflicts, snapshot references, remaining budget, protocol boundary           | A restart preserves committed work and cannot silently replenish the same run's budget.                  |
 
 **Concrete example of the contract.** In a synthetic standards review, the user requests all current obligations for a particular class of project. Index I reveals A and B. A's original policy gives a 30-day period. A later amendment says 14 days for a subset. B is inaccessible. A worker discovers C while reading the amendment. A useful return is conceptually as follows.
+
+<!-- markdownlint-disable no-hard-tabs -->
 
 ```json
 {
