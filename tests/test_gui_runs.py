@@ -99,7 +99,13 @@ def test_events_mirror_deltas_then_usage_then_done(
         ("text", ", world"),
     ]
     assert events[3] == {"seq": 3, "type": "usage", "prompt": 7, "completion": 3}
-    assert events[4] == {"seq": 4, "type": "done", "cancelled": False}
+    assert events[4] == {
+        "seq": 4,
+        "type": "done",
+        "cancelled": False,
+        "outcome": "complete",
+        "workers": {},
+    }
     assert [e["seq"] for e in events] == list(range(5))
 
 
@@ -121,6 +127,9 @@ def test_user_message_is_persisted_before_the_first_event(
     run = _start(chat_id, store, _session(client))
     assert client.reached[0, 0].wait(5)
     assert [m.content for m in store.load(chat_id).messages] == ["hi"]
+    pending = store.load(chat_id).messages[0].turn
+    assert pending
+    assert pending.outcome == "interrupted"
     assert run.events == []
     client.gates[0, 0].set()
     _collect(run)
@@ -153,8 +162,16 @@ def test_cancel_saves_the_partial_reply_and_reports_cancelled(
     run.cancel()
     client.gates[0, 1].set()
     events = _collect(run)
-    assert events[-1] == {"seq": len(events) - 1, "type": "done", "cancelled": True}
+    assert events[-1] == {
+        "seq": len(events) - 1,
+        "type": "done",
+        "cancelled": True,
+        "outcome": "cancelled",
+        "workers": {},
+    }
     saved = store.load(chat_id).messages
+    assert saved[0].turn
+    assert saved[0].turn.outcome == "cancelled"
     assert saved[-1].role == "assistant"
     assert saved[-1].content.startswith("Hello")
     assert not saved[-1].content.endswith("!")
@@ -241,6 +258,10 @@ def test_a_provider_error_becomes_an_error_event_and_the_chat_stays_usable(
     retry = _start(chat_id, store, session, "again")
     assert _collect(retry)[-1]["type"] == "done"
     assert store.load(chat_id).messages[-1].content == "Hello, world"
+    assert [m.turn.outcome for m in store.load(chat_id).messages if m.turn] == [
+        "failed",
+        "complete",
+    ]
 
 
 def test_reap_cancels_runs_whose_page_has_gone(chat_id: str, store: ChatStore) -> None:

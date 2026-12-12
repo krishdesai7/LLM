@@ -273,13 +273,16 @@ def create_chat(data: JSONBody[SettingsBody], state: State) -> dict[str, str]:
 @get("/api/chats/{chat_id:str}", sync_to_thread=True)
 def get_chat(chat_id: FromPath[str], state: State) -> dict[str, Any]:
     hub: Hub = state.hub
-    stored = hub.store.load(chat_id)
+    with hub.chat_lock(chat_id):
+        # If it finishes during load, attach will refresh the snapshot.
+        running = hub.runs.get(chat_id) is not None
+        stored = hub.store.load(chat_id)
     return {
         "id": stored.id,
         "title": title_of(stored.messages),
         "settings": asdict(stored.settings),
         "messages": [_message_json(m) for m in stored.messages],
-        "running": hub.runs.get(chat_id) is not None,
+        "running": running,
     }
 
 
@@ -454,6 +457,7 @@ async def _sse(run: ChatRun, after: int) -> AsyncGenerator[str]:
 
 def _message_json(message: Message) -> dict[str, Any]:
     return {
+        "turn": asdict(message.turn) if message.turn else None,
         "role": message.role,
         "content": message.content,
         "tool_calls": [asdict(call) for call in message.tool_calls],

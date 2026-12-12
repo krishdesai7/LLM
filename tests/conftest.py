@@ -41,6 +41,7 @@ class FakeDelta:
 @dataclass
 class FakeChoice:
     delta: FakeDelta
+    finish_reason: str | None = None
 
 
 @dataclass
@@ -55,9 +56,20 @@ class FakeChunk:
     usage: FakeUsage | None = None
 
 
+def _terminated(chunks: list[FakeChunk]) -> list[FakeChunk]:
+    """Supply normal terminal metadata only for ordinary scripted fakes."""
+    if not chunks or not all(isinstance(c, FakeChunk) for c in chunks):
+        return chunks
+    choices = [choice for chunk in chunks for choice in chunk.choices]
+    if not choices or any(c.finish_reason for c in choices):
+        return chunks
+    reason = "tool_calls" if any(c.delta.tool_calls for c in choices) else "stop"
+    return [*chunks, FakeChunk([FakeChoice(FakeDelta(), reason)])]
+
+
 class FakeStream:
     def __init__(self, chunks: list[FakeChunk]) -> None:
-        self._chunks = chunks
+        self._chunks = _terminated(chunks)
         self.closed = False
 
     def __iter__(self) -> Any:
@@ -90,7 +102,7 @@ class GatedStream:
     """Replays chunks, pausing before any chunk that has a gate."""
 
     def __init__(self, chunks: list[Any], round_no: int, client: GatedClient) -> None:
-        self._chunks = chunks
+        self._chunks = _terminated(chunks)
         self._round = round_no
         self._client = client
 

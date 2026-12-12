@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Final
 from rich.table import Table
 
 from .. import depth as depths
-from ..chat import ChatSession
+from ..chat import ChatSession, Outcome
 from ..ledger import Ledger
 from ..tools import web_toolbox
 from .cassette import Cassette, Mode, SuiteError
@@ -88,6 +88,9 @@ class Run:
     soft_limit: int = 0
     hard_limit: int = 0
     answer: str = ""
+    outcome: Outcome = Outcome.INTERRUPTED
+    workers: dict[str, Outcome] = field(default_factory=dict)
+    draft: str = ""
     score: Score = field(default_factory=Score)
     answered: bool = False
     calls: int = 0
@@ -260,7 +263,8 @@ def run_task(
     events: Counter[str] = session.last_events
     last = session.messages[-1] if session.messages else None
     answered = (
-        not events.get("stopped")
+        not error
+        and session.last_turn.outcome == Outcome.COMPLETE
         and last is not None
         and last.role == "assistant"
         and not last.tool_calls
@@ -278,7 +282,12 @@ def run_task(
         soft_limit=session.soft_budget,
         hard_limit=session.tool_budget,
         answer=answer,
-        score=score(task, answer),
+        outcome=session.last_turn.outcome,
+        workers=session.last_turn.workers,
+        draft=session.last_draft,
+        score=score(task, answer)
+        if answered
+        else Score(missed=[check.name for check in task.expect]),
         answered=answered,
         calls=events["calls"],
         failed=events["failed"],
@@ -375,6 +384,7 @@ def _totals_table(runs: Sequence[Run]) -> Table:
     for column in (
         "model",
         "coverage",
+        "if answered",
         "answered",
         "wrong",
         "calls",
@@ -388,10 +398,14 @@ def _totals_table(runs: Sequence[Run]) -> Table:
     for model in dict.fromkeys(run.model for run in runs):
         mine = [run for run in runs if run.model == model]
         scored = [c for run in mine if (c := run.score.coverage) is not None]
+        completed = [
+            c for run in mine if run.answered and (c := run.score.coverage) is not None
+        ]
         calls = sum(run.calls for run in mine)
         totals.add_row(
             model,
             f"{sum(scored) / len(scored):.0%}" if scored else "—",
+            f"{sum(completed) / len(completed):.0%}" if completed else "—",
             f"{sum(run.answered for run in mine)}/{len(mine)}",
             str(sum(len(run.score.wrong) for run in mine)),
             str(calls),
@@ -413,6 +427,6 @@ def _coverage(run: Run) -> str:
     if run.error and not run.answered:
         return "error"
     if not run.answered:
-        return "no answer"
+        return run.outcome
     coverage = run.score.coverage
     return "—" if coverage is None else f"{coverage:.0%}"

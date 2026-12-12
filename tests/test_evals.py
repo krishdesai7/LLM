@@ -509,3 +509,75 @@ def test_research_suite_checks_re_flags_and_package_licenses_accurately() -> Non
     assert "typer is MIT" in multiline_with_wrong_bleed.missed
     assert "httpx is BSD" in multiline_with_wrong_bleed.met
     assert "names the non-MIT packages" in multiline_with_wrong_bleed.met
+
+
+@pytest.mark.parametrize(
+    ("reason", "content", "expected"),
+    [
+        (None, "418 RFC 7168", "eof"),
+        ("length", "418 RFC 7168", "length"),
+        ("content_filter", "blocked", "filtered"),
+        ("stop", "", "empty"),
+        ("stop", "418 RFC 7168", "complete"),
+    ],
+)
+def test_sdk_finish_controls_grading(
+    tmp_path: Path, reason: str | None, content: str, expected: str
+) -> None:
+    from openai.types.chat import ChatCompletionChunk
+
+    chunk = ChatCompletionChunk.model_validate(
+        {
+            "id": "test",
+            "created": 1,
+            "model": "test",
+            "object": "chat.completion.chunk",
+            "choices": [
+                {"index": 0, "delta": {"content": content}, "finish_reason": reason}
+            ],
+        }
+    )
+    run = evals.run_task(
+        TASK, REF, _scripted([chunk]), cassettes=tmp_path, mode="offline"
+    )
+    complete = expected == "complete"
+    assert run.answered is complete
+    assert run.score.coverage == (1 if complete else 0)
+    assert run.outcome == expected
+    assert run.draft == ("" if complete else content)
+
+
+def test_partial_stream_error_cannot_be_graded(tmp_path: Path) -> None:
+    class Broken:
+        def __iter__(self) -> Any:
+            yield text_chunk("418 RFC 7168")
+            raise RuntimeError("lost stream")
+
+        def close(self) -> None:
+            pass
+
+    client = _scripted()
+    client.chat.completions.create = lambda **_: Broken()
+    run = evals.run_task(TASK, REF, client, cassettes=tmp_path, mode="offline")
+    assert not run.answered
+    assert not run.answer
+    assert run.score.coverage == 0
+    assert run.draft == "418 RFC 7168"
+    assert run.outcome == "failed"
+    assert "lost stream" in run.error
+
+
+def test_clipped_batch_cannot_run(tmp_path: Path) -> None:
+    from conftest import FakeChoice, FakeDelta
+
+    chunks = [
+        text_chunk("draft"),
+        *tool_call_chunks("record", '{"item":"x"}'),
+        FakeChunk([FakeChoice(FakeDelta(), "length")]),
+    ]
+    run = evals.run_task(
+        TASK, REF, _scripted(chunks), cassettes=tmp_path, mode="offline"
+    )
+    assert run.calls == run.items == 0
+    assert run.draft == "draft"
+    assert run.outcome == "length"

@@ -2,8 +2,8 @@
 
 Every line is an object with a ``type``: ``meta`` (first line), ``settings``
 (written at creation and again whenever the user changes one; the latest
-wins), ``message``, or ``spent`` (money the chat cost, in the provider's
-currency, as measured by :mod:`llm.gui.meter`; the chat's cost is their sum).
+wins), ``message``, ``turn_end`` (root and worker outcomes), or ``spent`` (money
+the chat cost, as measured by :mod:`llm.gui.meter`; the cost is their sum).
 Stream-only ``notice``, ``usage``, and ``error`` events live only on active
 :class:`~llm.gui.runs.ChatRun` buffers and are intentionally omitted from disk
 so reloaded LLM context stays clean. Appending never rewrites earlier bytes, so
@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from ..chat import Message, ToolCall
+from ..chat import Message, Outcome, ToolCall, TurnState
 from ..depth import DEFAULT, DepthName, parse
 
 __all__ = [
@@ -120,6 +120,17 @@ class ChatStore:
 
     def append_message(self, chat_id: str, message: Message) -> None:
         self._append(chat_id, _message_to_dict(message))
+
+    def finish_turn(self, chat_id: str, turn: TurnState) -> None:
+        self._append(
+            chat_id,
+            {
+                "type": "turn_end",
+                "turn_id": turn.id,
+                "outcome": turn.outcome,
+                "workers": turn.workers,
+            },
+        )
 
     def set_settings(self, chat_id: str, settings: Settings) -> None:
         self._append(chat_id, _settings_to_dict(settings))
@@ -289,9 +300,15 @@ def _message_to_dict(message: Message) -> dict[str, Any]:
     return {
         "type": "message",
         "role": message.role,
+        "turn_id": message.turn.id if message.turn else None,
         "content": message.content,
         "tool_calls": [
-            {"id": call.id, "name": call.name, "arguments": call.arguments}
+            {
+                "id": call.id,
+                "name": call.name,
+                "arguments": call.arguments,
+                "local_id": call.local_id,
+            }
             for call in message.tool_calls
         ],
         "tool_call_id": message.tool_call_id,
@@ -336,7 +353,10 @@ def _tool_call_from_dict(raw: Any) -> ToolCall:
         msg = "a tool call must be an object"
         raise TypeError(msg)
     return ToolCall(
-        id=_text(raw["id"]), name=_text(raw["name"]), arguments=_text(raw["arguments"])
+        id=_text(raw["id"]),
+        name=_text(raw["name"]),
+        arguments=_text(raw["arguments"]),
+        local_id=_text(raw.get("local_id")),
     )
 
 
@@ -347,8 +367,10 @@ def _message_from_dict(record: dict[str, Any]) -> Message:
         msg = "not a message"
         raise ValueError(msg)
     call_id = record.get("tool_call_id")
+    turn_id = _text(record.get("turn_id"))
     return Message(
         role=role,
+        turn=TurnState(turn_id) if turn_id and role == "user" else None,
         content=_text(record.get("content")),
         tool_calls=[_tool_call_from_dict(call) for call in calls],
         tool_call_id=None if call_id is None else _text(call_id),
@@ -440,6 +462,7 @@ class _Body:
     settings: Settings | None = None
     messages: list[Message] = field(default_factory=list)
     spent: float = 0.0
+    current: TurnState | None = None
 
     def safe_take(self, record: dict[str, Any]) -> None:
         with suppress(ValueError, KeyError, TypeError):
@@ -451,7 +474,19 @@ class _Body:
         if kind == "settings":
             self.settings = _settings_from_dict(record)
         elif kind == "message":
-            self.messages.append(_message_from_dict(record))
+            message = _message_from_dict(record)
+            self.messages.append(message)
+            if message.role == "user":
+                self.current = message.turn
+        elif (
+            kind == "turn_end" and self.current and record["turn_id"] == self.current.id
+        ):
+            workers = record.get("workers", {})
+            if isinstance(workers, dict):
+                parsed = {key: Outcome(value) for key, value in workers.items()}
+                self.current.outcome = Outcome(record["outcome"])
+                self.current.workers = parsed
+                self.current = None
         elif kind == "spent":
             self.spent += _number(record["amount"], 0.0)
 

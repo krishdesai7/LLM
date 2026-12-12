@@ -131,7 +131,7 @@ def run_all(
     or task, and one ``tool_result`` as each finishes. Closing the stream
     tells the sub-agents to stop at their next step, without waiting for them.
     """
-    from .chat import Delta  # imports this module, so it cannot sit at the top
+    from .chat import Delta, Outcome  # imports this module
 
     jobs: list[tuple[ToolCall, str, str | None, str]] = []
     for call in calls:
@@ -158,6 +158,7 @@ def run_all(
     )
     try:
         for job in jobs:
+            parent.last_turn.workers[job[0].local_id] = Outcome.INTERRUPTED
             pool.submit(_work, parent, job, updates, stop)
         remaining = len(jobs)
         while remaining:
@@ -166,12 +167,17 @@ def run_all(
                 yield payload
                 continue
             call, label, output, child = payload
+            parent.last_turn.workers[call.local_id] = child.last_turn.outcome
             _merge(parent, child)
             answer(call, output)
             remaining -= 1
             yield Delta(kind="tool_result", text=f"[{label}] {_head(output)}")
     finally:
         stop.set()
+        for job in jobs:
+            key = job[0].local_id
+            if parent.last_turn.workers.get(key) == Outcome.INTERRUPTED:
+                parent.last_turn.workers[key] = Outcome.CANCELLED
         pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -225,6 +231,8 @@ def _work(
     # ruff: ignore[blind-except] - a sub-agent must always report back
     except Exception as exc:
         output = f"Error: the sub-agent failed: {type(exc).__name__}: {exc}"
+        if child.last_draft:
+            output += f"\nPartial draft (unverified): {child.last_draft[:REPORT_CHARS]}"
         updates.put(("done", (call, label, output, child)))
         return
     updates.put(("done", (call, label, _report(child, item), child)))
@@ -253,9 +261,14 @@ def spawn(parent: ChatSession) -> ChatSession:
 
 
 def _report(child: ChatSession, item: str | None) -> str:
+    from .chat import Outcome
+
     last = child.messages[-1] if child.messages else None
     answer = last.content if last is not None and last.role == "assistant" else ""
     status, body = _split_status(answer)
+    if child.last_turn.outcome != Outcome.COMPLETE:
+        status = "in_progress"
+        body = f"Incomplete report ({child.last_turn.outcome}). {body}".strip()
     if len(body) > REPORT_CHARS:
         body = body[: REPORT_CHARS - 1].rstrip() + "…"
     calls = sum(message.role == "tool" for message in child.messages)

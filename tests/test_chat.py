@@ -124,8 +124,9 @@ def test_abandoned_stream_still_saves_what_arrived(make_session: Any) -> None:
 
 def test_empty_chunks_are_tolerated(make_session: Any) -> None:
     session = make_session(chunks=[FakeChunk()])
-    assert list(session.stream("hi")) == []
-    assert session.messages[-1].content == ""
+    assert all(delta.kind == "notice" for delta in session.stream("hi"))
+    assert session.messages[-1].role == "user"
+    assert session.last_turn.outcome == "eof"
 
 
 def test_transcript_is_markdown(make_session: Any) -> None:
@@ -429,7 +430,7 @@ def test_tool_calls_without_chunk_index_group_by_id(make_session: Any) -> None:
     ]
     session = make_session(
         rounds=[
-            chunks,
+            [*chunks, FakeChunk([FakeChoice(FakeDelta(), "tool_calls")])],
             [text_chunk("ok")],
         ],
         tools=ToolBox(

@@ -17,7 +17,7 @@ from conftest import (
     tool_call_chunks,
 )
 
-from llm import delegate, depth
+from llm import delegate, depth, evals
 from llm.chat import ChatSession
 from llm.delegate import SUBAGENT_PROMPT
 from llm.ledger import Ledger
@@ -25,6 +25,7 @@ from llm.tools import Tool, ToolBox, web_toolbox
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
 #: A phrase only the sub-agent's system prompt contains.
 CHILD_MARK = SUBAGENT_PROMPT.split(".")[0]
@@ -285,3 +286,21 @@ def test_refused_and_bad_delegate_deltas_carry_label_prefix() -> None:
     assert any(t.startswith("[delegate] Error:") for t in result_deltas)
     assert any(t.startswith("[Beta] Error: not run.") for t in result_deltas)
     assert any(t.startswith("[Alpha] Sub-agent report") for t in result_deltas)
+
+
+def test_stopped_worker_does_not_disqualify_root(tmp_path: Path) -> None:
+    client: Any = _one_delegation(
+        lambda _task, _round: tool_call_chunks("web_search", '{"query":"x"}')
+    )
+    run = evals.run_task(
+        evals.Task("worker", "p"),
+        REF,
+        client,
+        mode="offline",
+        cassettes=tmp_path,
+        budget=1,
+    )
+    assert run.answered
+    assert run.answer == "Final."
+    assert run.outcome == "complete"
+    assert list(run.workers.values()) == ["stopped"]

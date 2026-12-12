@@ -449,7 +449,7 @@ test("openChat ignores stale out-of-order responses and settings preserve aliase
               id: "b",
               settings: { model: "kimi-k3", system: null, temperature: null, web: false, depth: "normal" },
               running: false,
-              messages: [{ role: "user", content: "Chat B" }],
+              messages: [{ role: "user", content: "Chat B", turn: { outcome: "interrupted" } }],
             }),
           );
       }),
@@ -468,6 +468,7 @@ test("openChat ignores stale out-of-order responses and settings preserve aliase
 
   assert.equal(gui.state.chat.id, "b");
   assert.match(gui.els.column.textContent, /Chat B/);
+  assert.match(gui.els.column.querySelector(".outcome").textContent, /interrupted/i);
   assert.doesNotMatch(gui.els.column.textContent, /Chat A/);
 
   // openSettings must not assign a provider prefix to prefix-resolved/alias specs like "kimi-k3".
@@ -478,4 +479,12 @@ test("openChat ignores stale out-of-order responses and settings preserve aliase
   await gui.saveSettings({ preventDefault() {} });
   assert.equal(gui.state.chat.settings.model, "kimi-k3");
   assert.equal(gui.state.chat.settings.temperature, 0.15);
+});
+
+test("incomplete outcomes remain visible with work hidden", () => {
+  const gui = makeCtx();
+  const turn = new gui.Turn(new FakeElement("div"));
+  turn.handle({ type: "text", text: "partial" });
+  turn.handle({ type: "done", outcome: "cancelled" });
+  assert.match(turn.root.querySelector(".outcome").textContent, /cancelled/i);
 });

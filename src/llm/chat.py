@@ -12,7 +12,9 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date
+from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, Protocol, cast, override
+from uuid import uuid4
 
 from . import delegate, ledger, repair
 from .depth import DEFAULT, DEPTHS, DepthName
@@ -50,7 +52,9 @@ __all__: list[str] = [
     "ChatSession",
     "Delta",
     "Message",
+    "Outcome",
     "ToolCall",
+    "TurnState",
     "Usage",
 ]
 
@@ -159,6 +163,7 @@ class ToolCall:
     id: str
     name: str
     arguments: str
+    local_id: str = field(default_factory=lambda: uuid4().hex, compare=False)
 
     def as_param(self) -> dict[str, Any]:
         return {
@@ -171,6 +176,29 @@ class ToolCall:
         return f"{self.name}({_compact(self.arguments)})"
 
 
+class Outcome(StrEnum):
+    COMPLETE = "complete"
+    STOPPED = "stopped"
+    LENGTH = "length"
+    FILTERED = "filtered"
+    REFUSED = "refused"
+    EMPTY = "empty"
+    EOF = "eof"
+    INVALID = "invalid"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+
+
+@dataclass(slots=True)
+class TurnState:
+    """A prompt without a committed ending reads as interrupted after a crash."""
+
+    id: str = field(default_factory=lambda: uuid4().hex)
+    outcome: Outcome = Outcome.INTERRUPTED
+    workers: dict[str, Outcome] = field(default_factory=dict)
+
+
 @dataclass(slots=True)
 class Message:
     role: Role
@@ -181,6 +209,8 @@ class Message:
     #: it (see :data:`llm.registry.ReasoningReplay`).
     reasoning: str = ""
     reasoning_seconds: float = 0.0
+    # Local metadata on the user message only. Never part of the API request.
+    turn: TurnState | None = None
 
     def as_param(self, *, with_reasoning: bool = False) -> ChatCompletionMessageParam:
         """This message as the API expects it.
@@ -278,6 +308,8 @@ class ChatSession:
     #: What the harness did last turn, by kind: tool calls made and failed,
     #: and each way it stepped in to keep the model on track
     last_events: Counter[str] = field(default_factory=Counter)
+    last_turn: TurnState = field(default_factory=TurnState)
+    last_draft: str = ""
 
     @property
     def model_id(self) -> str:
@@ -292,6 +324,8 @@ class ChatSession:
         self.messages.clear()
         self.last_usage = None
         self.last_events.clear()
+        self.last_turn = TurnState()
+        self.last_draft = ""
         if self.tools is not None:
             self.tools.reset()
 
@@ -365,7 +399,7 @@ class ChatSession:
             delta.text for delta in self.stream(prompt) if delta.kind == "text"
         )
 
-    def stream(self, prompt: str) -> Generator[Delta]:
+    def stream(self, prompt: str, *, turn: TurnState | None = None) -> Generator[Delta]:
         """Stream a turn, running any tools the model asks for along the way.
 
         Once ``tool_budget`` calls have run, the model gets one more round with
@@ -375,7 +409,9 @@ class ChatSession:
         History is updated as each round completes, so an abandoned stream
         still leaves the conversation coherent.
         """
-        self.messages.append(Message(role="user", content=prompt))
+        self.last_turn = turn or TurnState()
+        self.last_draft = ""
+        self.messages.append(Message(role="user", content=prompt, turn=self.last_turn))
         self.last_usage = None
         self.last_events = Counter()
         self.delegates_used = 0
@@ -383,6 +419,12 @@ class ChatSession:
             self.tools.start_turn()
         try:
             yield from self._turn()
+        except GeneratorExit:
+            self.last_turn.outcome = Outcome.CANCELLED
+            raise
+        except Exception:
+            self.last_turn.outcome = Outcome.FAILED
+            raise
         finally:
             if self.tools is not None:
                 self.last_events.update(self.tools.events)
@@ -396,6 +438,10 @@ class ChatSession:
         while True:
             outcome = _RoundOutcome()
             yield from self._round(outcome, final=left <= 0, extra=correction)
+            if outcome.failure:
+                self.last_turn.outcome = outcome.failure
+                yield Delta("notice", f"Reply incomplete ({outcome.failure}).")
+                return
             correction = []
             if not outcome.calls:
                 deltas, correction, corrected = self._resolve_no_calls(
@@ -405,9 +451,11 @@ class ChatSession:
                 if correction:
                     continue
                 if not outcome.calls:
+                    self.last_turn.outcome = Outcome.COMPLETE
                     return
             if left <= 0:
                 yield from self._stop_after_budget(outcome.calls)
+                self.last_turn.outcome = Outcome.STOPPED
                 return
             yield from self._run_tools(outcome.calls, budget=left)
             left = max(0, left - len(outcome.calls))
@@ -512,6 +560,7 @@ class ChatSession:
         stream: _Stream = self._create(final=final, extra=extra)
         try:
             for chunk in stream:
+                outcome.observe(chunk)
                 if (usage := _usage_of(response=chunk)) is not None:
                     round_usage = usage
                 for raw in _deltas_of(chunk):
@@ -526,10 +575,15 @@ class ChatSession:
                 if tail:
                     yield Delta(kind="text", text=tail)
         finally:
-            stream.close()
-            self._record_round(
-                outcome, pending, text, thinking, watch, round_usage, completed
-            )
+            try:
+                stream.close()
+            except Exception:
+                completed = False
+                raise
+            finally:
+                self._record_round(
+                    outcome, pending, text, thinking, watch, round_usage, completed
+                )
 
     def _record_round(
         self,
@@ -550,13 +604,16 @@ class ChatSession:
         watch.stop()
         body = "".join(text).strip()
         thought = "".join(thinking)
+        outcome.failure = outcome.validate(body, pending)
+        if not completed or outcome.failure:
+            self.last_draft = body
         calls: list[ToolCall] = (
             [partial.build(index) for index, partial in sorted(pending.items())]
-            if completed
+            if completed and not outcome.failure
             else []
         )
         outcome.calls.extend(calls)
-        if completed or body or thought:
+        if calls or body or thought:
             self.messages.append(
                 Message(
                     role="assistant",
@@ -721,6 +778,35 @@ class _RoundOutcome:
 
     calls: list[ToolCall] = field(default_factory=list)
     held: str = ""
+    reason: str | None = None
+    failure: Outcome | None = None
+
+    def observe(self, chunk: Any) -> None:
+        if not getattr(chunk, "choices", None):
+            return  # Includes the final usage-only chunk.
+        choice = chunk.choices[0]
+        if self.reason is not None or len(chunk.choices) != 1:
+            self.failure = Outcome.INVALID
+        if getattr(choice.delta, "refusal", None):
+            self.failure = Outcome.REFUSED
+        self.reason = getattr(choice, "finish_reason", None)
+
+    def validate(self, body: str, pending: dict[int, _PartialCall]) -> Outcome | None:
+        if self.failure:
+            return self.failure
+        if self.reason == "stop" and not pending:
+            return None if body else Outcome.EMPTY
+        if self.reason == "tool_calls" and pending:
+            return (
+                None
+                if all(call.name.strip() for call in pending.values())
+                else Outcome.INVALID
+            )
+        return {
+            None: Outcome.EOF,
+            "length": Outcome.LENGTH,
+            "content_filter": Outcome.FILTERED,
+        }.get(self.reason, Outcome.INVALID)
 
 
 class _LeakFilter:
@@ -915,6 +1001,8 @@ def _deltas_of(chunk: Any) -> Generator[Delta]:
     )
     if isinstance(thinking, str) and thinking:
         yield Delta(kind="reasoning", text=thinking)
+    if refusal := getattr(delta, "refusal", None):
+        yield Delta(kind="text", text=refusal)
     if delta.content:
         yield Delta(kind="text", text=delta.content)
 

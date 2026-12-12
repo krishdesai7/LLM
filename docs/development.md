@@ -40,6 +40,8 @@ for delta in session.stream("hello"):
 - `tool_result`
 - `notice`
 
+After exhausting the stream, check `session.last_turn.outcome` for completion and `session.last_turn.workers` for individual worker outcomes. The counters in `last_events` include worker activity. A nonempty answer requires an explicit `stop` finish reason. A tool batch requires `tool_calls`. Streams without terminal metadata are treated as incomplete, even if text arrived. `session.last_draft` preserves text from an interrupted round.
+
 Reasoning and tool chatter never leak into the answer. A tool is just a schema plus a callable, so writing your own takes a few lines:
 
 ```python

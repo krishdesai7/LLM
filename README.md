@@ -248,7 +248,7 @@ The GUI uses the same engine as `llm chat` (models, web search, Reddit, the date
 - **Settings** (model, system prompt, temperature, web on or off) are set per chat, in the header.
 - **Cost:** for Moonshot, the header shows the chat's cost so far and the account balance. These figures are inferred from balance readings, so read the limitations in [docs/cost-tracking.md](docs/cost-tracking.md) before relying on them.
 
-Each chat is saved as one JSON Lines file, which is appended to as the conversation goes, so a crash loses at most the last line.
+Each chat is saved as one append-only JSON Lines file. Cancelled, failed and truncated replies keep their partial text and show a warning even after reload. A crash can lose the current unsaved round. A prompt without its closing record is marked interrupted. Older chats have no recorded outcomes.
 
 The GUI listens on `127.0.0.1` only. The link `llm gui` prints carries a random token that changes on each launch. Requests without the token, from another origin, or for another hostname are refused. That protects you from other websites, but not from other processes on your machine.
 
@@ -288,7 +288,7 @@ Each run reports:
 - sub-agents, and notes items finished out of the total
 - tokens and time
 
-Each model also gets a total. Everything, answers and transcripts included, is saved as JSON. The command prints the file's path.
+Each model gets coverage over all tasks with checks and separately over those it answered. Incomplete replies count as zero coverage on checked tasks. A stopped worker can still lead to a valid parent answer. The saved JSON includes the parent outcome, worker outcomes, any incomplete draft, the graded answer and the transcript. The command prints the file's path.
 
 ## Config
 

@@ -265,7 +265,7 @@ class Turn {
       case "usage":
         return void this.root.append(el("div", "usage", `${event.prompt} in / ${event.completion} out`));
       case "error": return this.error(event.text, event.at);
-      case "done": return this.finish(event.at);
+      case "done": return this.finish(event.at, event);
     }
   }
 
@@ -389,11 +389,21 @@ class Turn {
     this.root.append(el("div", "error", text));
   }
 
-  finish(at) {
+  finish(at, terminal) {
     this.closeThinking(at);
     this.closeAnswer();
     this.running = false;
     this.updateWork();
+    const outcome = terminal?.outcome;
+    if (outcome && outcome !== "complete") {
+      const labels = {
+        cancelled: "Cancelled", failed: "Request failed", interrupted: "Interrupted",
+        stopped: "Tool budget exhausted", length: "Output limit reached",
+        eof: "Stream ended unexpectedly", filtered: "Filtered by provider",
+        refused: "Model refused", empty: "Empty response", invalid: "Invalid response",
+      };
+      this.root.append(el("div", "outcome error", `${labels[outcome] || outcome} · Reply incomplete`));
+    }
   }
 
   // For chats loaded from disk.
@@ -421,9 +431,17 @@ function renderMessages(messages) {
     return;
   }
   let turn = null;
+  let terminal = null;
+  function finishTurn() {
+    if (!terminal) return;
+    turn ??= new Turn(els.column);
+    turn.finish(undefined, terminal);
+  }
   const calls = new Map(); // tool_call_id -> its row
   for (const message of messages) {
     if (message.role === "user") {
+      finishTurn();
+      terminal = message.turn;
       els.column.append(el("div", "user", message.content));
       turn = null;
     } else if (message.role === "assistant") {
@@ -440,6 +458,7 @@ function renderMessages(messages) {
       if (row) row.append(el("span", "result", `↳ ${describeResult(message.content)}`));
     }
   }
+  finishTurn();
   els.box.scrollTop = els.box.scrollHeight;
 }
 
@@ -558,6 +577,7 @@ async function openChat(id) {
     // came before the prompt that started it.
     const lastUser = messages.map((m) => m.role).lastIndexOf("user");
     messages = messages.slice(0, lastUser + 1);
+    if (lastUser >= 0) messages[lastUser] = { ...messages[lastUser], turn: null };
   }
   renderMessages(messages);
   state.turn = null;

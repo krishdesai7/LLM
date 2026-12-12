@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 from openai import OpenAIError
 
 from .. import reddit
-from ..chat import Message
+from ..chat import Message, Outcome, TurnState
 from ..registry import LLMError
 
 if TYPE_CHECKING:
@@ -61,6 +61,7 @@ class ChatRun:
         self.session = session
         self.store = store
         self.prompt = prompt
+        self.turn = TurnState()
         self.owner = owner
         self._prepare = prepare
         self._prepare_thread: threading.Thread | None = None
@@ -92,7 +93,9 @@ class ChatRun:
 
     def start(self) -> None:
         try:
-            self.store.append_message(self.chat_id, Message("user", self.prompt))
+            self.store.append_message(
+                self.chat_id, Message("user", self.prompt, turn=self.turn)
+            )
             self._user_persisted = True
         # ruff: ignore[blind-except] - worker emits error and done events instead
         except Exception as exc:
@@ -154,7 +157,7 @@ class ChatRun:
                 raise self._startup_error
             with (
                 reddit.cancel_on(self._cancel),
-                closing(session.stream(self.prompt)) as stream,
+                closing(session.stream(self.prompt, turn=self.turn)) as stream,
             ):
                 for delta in stream:
                     event: dict[str, Any] = {
@@ -169,6 +172,7 @@ class ChatRun:
                     if self._cancel.is_set():
                         break
         except (OpenAIError, LLMError) as exc:
+            self.turn.outcome = Outcome.FAILED
             self._emit(
                 {
                     "type": "error",
@@ -178,6 +182,7 @@ class ChatRun:
             )
         # ruff: ignore[blind-except] - a worker must always end with `done`
         except Exception as exc:
+            self.turn.outcome = Outcome.FAILED
             self._emit(
                 {
                     "type": "error",
@@ -193,6 +198,8 @@ class ChatRun:
         try:
             self._answer_unrun_tool_calls()
             self._flush(persisted)
+            if self._user_persisted:
+                self.store.finish_turn(self.chat_id, self.turn)
         # ruff: ignore[blind-except] - nothing may stop the run ending with `done`
         except Exception as exc:
             self._emit({"type": "error", "text": f"could not save chat: {exc}"})
@@ -208,7 +215,14 @@ class ChatRun:
                         "completion": usage.completion_tokens,
                     }
                 )
-            self._emit({"type": "done", "cancelled": self._cancel.is_set()})
+            self._emit(
+                {
+                    "type": "done",
+                    "cancelled": self._cancel.is_set(),
+                    "outcome": self.turn.outcome,
+                    "workers": self.turn.workers,
+                }
+            )
             self._done.set()
 
     def _answer_unrun_tool_calls(self) -> None:
