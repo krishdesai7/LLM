@@ -364,45 +364,42 @@ def eval_(
 
     from . import evals
 
-    if offline and record:
-        raise typer.BadParameter("--offline and --record don't mix")
+    mode = _eval_mode(offline=offline, record=record)
     level = _parse_depth(depth_name)
-    base_mode: evals.Mode = "offline" if offline else "record" if record else "auto"
     path = Path(suite).expanduser() if suite else evals.SUITE
     tasks = _eval_tasks(path, only)
     registry = _load_registry()
     cassettes = evals.cassette_dir(path)
+    replay_mode: evals.Mode = "offline" if mode == "offline" else "auto"
     done: list[evals.Run] = []
-    for model in models:
-        try:
-            ref, client = registry.open(model)
-        except LLMError as exc:
-            _die(exc)
-        for task in tasks:
-            for attempt in range(runs):
-                # Only the first run of a fresh recording records afresh.
-                fresh = base_mode == "record" and attempt == 0 and model == models[0]
-                attempt_mode: evals.Mode = (
-                    "record" if fresh else ("offline" if offline else "auto")
-                )
-                done.append(
-                    _run_eval_attempt(
-                        task,
-                        ref,
-                        client,
-                        cassettes=cassettes,
-                        mode=attempt_mode,
-                        level=level,
-                        budget=budget,
-                        delegates=not no_delegate,
-                        attempt=attempt,
-                        runs=runs,
-                    )
-                )
+    for index, model in enumerate(models):
+        ref, client = _open_spec(registry, model)
+        done.extend(
+            _run_model_eval(
+                ref,
+                client,
+                tasks,
+                cassettes=cassettes,
+                mode=replay_mode,
+                record_first=mode == "record" and index == 0,
+                runs=runs,
+                level=level,
+                budget=budget,
+                delegates=not no_delegate,
+            )
+        )
     detail, totals = evals.report(done)
     ui.console.print(detail)
     ui.console.print(totals)
     ui.console.print(f"[meta]saved {evals.save(done, path)}[/meta]")
+
+
+def _eval_mode(*, offline: bool, record: bool) -> evals.Mode:
+    if offline and record:
+        raise typer.BadParameter("--offline and --record don't mix")
+    if offline:
+        return "offline"
+    return "record" if record else "auto"
 
 
 def _eval_tasks(path: Path, only: list[str] | None) -> list[evals.Task]:
@@ -419,6 +416,42 @@ def _eval_tasks(path: Path, only: list[str] | None) -> list[evals.Task]:
         known = ", ".join(task.id for task in tasks)
         raise typer.BadParameter(f"no task {', '.join(unknown)}; the suite has {known}")
     return [task for task in tasks if task.id in only]
+
+
+def _run_model_eval(
+    ref: ModelRef,
+    client: OpenAI,
+    tasks: list[evals.Task],
+    *,
+    cassettes: Path,
+    mode: evals.Mode,
+    record_first: bool,
+    runs: int,
+    level: depth.DepthName,
+    budget: int | None,
+    delegates: bool,
+) -> list[evals.Run]:
+    results: list[evals.Run] = []
+    for task in tasks:
+        for attempt in range(runs):
+            attempt_mode: evals.Mode = (
+                "record" if record_first and attempt == 0 else mode
+            )
+            results.append(
+                _run_eval_attempt(
+                    task,
+                    ref,
+                    client,
+                    cassettes=cassettes,
+                    mode=attempt_mode,
+                    level=level,
+                    budget=budget,
+                    delegates=delegates,
+                    attempt=attempt,
+                    runs=runs,
+                )
+            )
+    return results
 
 
 def _run_eval_attempt(
@@ -484,6 +517,13 @@ def _load_registry() -> Registry:
         _die(exc)
 
 
+def _open_spec(registry: Registry, spec: str) -> tuple[ModelRef, OpenAI]:
+    try:
+        return registry.open(spec)
+    except LLMError as exc:
+        _die(exc)
+
+
 def _open(
     registry: Registry, model: str | None, *, interactive: bool = True
 ) -> tuple[ModelRef, OpenAI]:
@@ -496,10 +536,7 @@ def _open(
             f"{escape(str(config_path()))}"
         )
         raise typer.Exit(1)
-    try:
-        return registry.open(spec)
-    except LLMError as exc:
-        _die(exc)
+    return _open_spec(registry, spec)
 
 
 def _params(temperature: float | None) -> dict[str, float]:

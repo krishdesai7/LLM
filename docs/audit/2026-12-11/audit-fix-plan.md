@@ -130,10 +130,10 @@ Establish a green check baseline before touching application behavior.
 
 Split functions currently above `complexipy`'s default threshold (15) into well-named helpers (re-checking after earlier phases refactor several of them):
 
-- [ ] `ChatSession._turn` (19) and `ChatSession._run_tools` (16) in [chat.py](file:///Users/krish/Developer/LLM/src/llm/chat.py)
-- [ ] `cli.eval_` (36) in [cli.py](file:///Users/krish/Developer/LLM/src/llm/cli.py)
-- [ ] `evals.runner.report` (16) in [runner.py](file:///Users/krish/Developer/LLM/src/llm/evals/runner.py)
-- [ ] `gui.store._parse` (16) in [store.py](file:///Users/krish/Developer/LLM/src/llm/gui/store.py)
-- [ ] `Ledger.apply` (22) in [ledger.py](file:///Users/krish/Developer/LLM/src/llm/ledger.py)
-- [ ] `_RedlibParser.handle_starttag` (19) in [reddit.py](file:///Users/krish/Developer/LLM/src/llm/reddit.py)
-- [ ] `repair._trailing` (17) in [repair.py](file:///Users/krish/Developer/LLM/src/llm/repair.py)
+- [x] `ChatSession._turn` (19) and `ChatSession._run_tools` (16) in [chat.py](file:///Users/krish/Developer/LLM/src/llm/chat.py)
+- [x] `cli.eval_` (36) in [cli.py](file:///Users/krish/Developer/LLM/src/llm/cli.py)
+- [x] `evals.runner.report` (16) in [runner.py](file:///Users/krish/Developer/LLM/src/llm/evals/runner.py)
+- [x] `gui.store._parse` (16) in [store.py](file:///Users/krish/Developer/LLM/src/llm/gui/store.py)
+- [x] `Ledger.apply` (22) in [ledger.py](file:///Users/krish/Developer/LLM/src/llm/ledger.py)
+- [x] `_RedlibParser.handle_starttag` (19) in [reddit.py](file:///Users/krish/Developer/LLM/src/llm/reddit.py)
+- [x] `repair._trailing` (17) in [repair.py](file:///Users/krish/Developer/LLM/src/llm/repair.py)

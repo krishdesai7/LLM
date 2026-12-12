@@ -19,8 +19,11 @@ from .. import web
 from ..registry import LLMError
 
 if TYPE_CHECKING:
+    from _thread import lock
     from pathlib import Path
     from types import TracebackType
+
+    from ..web import Network
 
 __all__: list[str] = ["Cassette", "Mode", "SuiteError"]
 
@@ -37,27 +40,28 @@ class Cassette:
     """Swaps the web module's network calls for a recording, while active."""
 
     def __init__(self, path: Path, *, mode: Mode = "auto") -> None:
-        self.path = path
+        self.path: Path = path
         self.mode: Mode = mode
         self._entries: dict[str, dict[str, Any]] = {"read": {}, "search": {}}
         self._changed = False
         # Sub-agents read from their own threads.
-        self._lock = threading.Lock()
+        self._lock: lock = threading.Lock()
         self._outer: web.Network | None = None
 
     def __enter__(self) -> Self:
         # A fresh recording replaces the old one even if it ends up empty.
-        self._changed = self.mode == "record"
+        self._changed: bool = self.mode == "record"
         if self.mode != "record" and self.path.is_file():
-            saved = _load_cassette(self.path)
+            saved: dict[str, Any] = _load_cassette(self.path)
             for kind in self._entries:
-                section = saved.get(kind, {})
+                section: Any = saved.get(kind, {})
                 if not isinstance(section, dict):
-                    msg = f"invalid cassette section {kind!r} at {self.path}"
+                    msg: str = f"invalid cassette section {kind!r} at {self.path}"
                     raise SuiteError(msg)
                 self._entries[kind].update(section)
         network: web.Network = self
-        self._outer, web.recorder = web.recorder, network
+        self._outer: Network | None = web.recorder
+        web.recorder = network
         return self
 
     def __exit__(
@@ -73,16 +77,16 @@ class Cassette:
     # -- the two network calls, as web.Network --------------------------------
 
     def read(self, url: str) -> str:
-        key = web.normalize_url(url)
-        entry = self._replay("read", key)
+        key: str = web.normalize_url(url)
+        entry: dict[str, Any] | None = self._replay("read", key)
         if entry is None:
             if self.mode == "offline":
                 raise web.FetchError(
                     "unreachable", url, detail="not in the recording (offline run)"
                 )
-            entry = self._live("read", key, lambda: {"text": web.live_read(url)})
+            entry = self._live("read", key, fetch=lambda: {"text": web.live_read(url)})
         if "error" in entry:
-            raise _error(entry["error"])
+            raise _error(recorded=entry["error"])
         return entry["text"]
 
     def search(
