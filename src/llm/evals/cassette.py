@@ -22,11 +22,11 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import TracebackType
 
-__all__ = ["Cassette", "Mode", "SuiteError"]
+__all__: list[str] = ["Cassette", "Mode", "SuiteError"]
 
 #: ``auto`` replays what is recorded and records what is new; ``record``
 #: starts the recording afresh; ``offline`` uses only what is recorded.
-Mode = Literal["auto", "record", "offline"]
+type Mode = Literal["auto", "record", "offline"]
 
 
 class SuiteError(LLMError):

@@ -82,7 +82,7 @@ For many independent items that each need several calls, the model can hand an i
 
 ## Reddit
 
-Reddit turns away scripted requests with a JavaScript challenge, a login wall or a 403, so Reddit links take their own route. With `LLM_REDDIT_URL` pointing at a self-hosted [Redlib](https://github.com/redlib-org/redlib), threads come back in full as a comment tree, 25,000 characters at a time. Without it, or if Redlib is down, they fall back to Reddit's RSS feeds. The feeds allow about one page a minute and carry only some comments.
+Reddit turns away scripted requests with a JavaScript challenge, a login wall or a 403, so Reddit links take their own route. With `LLM_REDDIT_URL` pointing at a self-hosted [Redlib](https://github.com/Nachtalb/redlib) (Nachtalb's maintained fork; upstream is currently broken), threads come back in full as a comment tree, 25,000 characters at a time. Without it, or if Redlib is down, they fall back to Reddit's RSS feeds. The feeds allow about one page a minute and carry only some comments.
 
 Redlib gets automatic startup when `LLM_REDDIT_URL` meets all of these conditions:
 

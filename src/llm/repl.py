@@ -302,9 +302,9 @@ _COMMANDS: dict[str, Callable[[_Loop, str], None]] = {
 }
 
 _HELP = """[bold]commands[/bold]
-  [prompt]/model[/prompt] [meta][spec][/meta]   switch model (no arg opens the picker)
+  [prompt]/model[/prompt] [meta][spec][/meta]   switch model  ([meta]/m[/meta])
   [prompt]/system[/prompt] [meta][text][/meta]  show or set the system prompt
-  [prompt]/clear[/prompt]           forget the conversation so far
+  [prompt]/clear[/prompt]           forget the conversation so far  ([meta]/new[/meta])
   [prompt]/history[/prompt]         replay the conversation
   [prompt]/save[/prompt] [meta][path][/meta]    write the transcript as markdown
   [prompt]/web[/prompt]             toggle web search + page fetching
@@ -312,7 +312,8 @@ _HELP = """[bold]commands[/bold]
   [prompt]/markdown[/prompt]        toggle rendered markdown vs. live streaming
   [prompt]/temp[/prompt] [meta][N|off][/meta]    show, set or unset sampling temperature
   [prompt]/providers[/prompt]       which providers have keys
-  [prompt]/exit[/prompt]            quit  ([meta]ctrl-d[/meta] also works)
+  [prompt]/help[/prompt]            this help  ([meta]/?[/meta])
+  [prompt]/exit[/prompt]            quit  ([meta]/quit[/meta] or [meta]ctrl-d[/meta])
 
 [meta]enter sends · alt+enter (or esc then enter) inserts a newline[/meta]"""
 

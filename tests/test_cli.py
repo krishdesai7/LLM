@@ -253,14 +253,14 @@ def test_models_providers_and_resolve_commands(
     monkeypatch.setattr(
         catalog,
         "list_models",
-        lambda prov, refresh=False: ["m-refreshed"] if refresh else ["m-cached"],
+        lambda *_a, refresh=False: ["m-refreshed"] if refresh else ["m-cached"],
     )
     listed = CliRunner().invoke(app, ["models", "--refresh"])
     assert listed.exit_code == 0, listed.output
     assert "Alpha" in listed.stdout
     assert "m-refreshed" in listed.stdout
 
-    monkeypatch.setattr(catalog, "list_models", lambda _p, refresh=False: [])
+    monkeypatch.setattr(catalog, "list_models", lambda *_a, **_kw: [])
     no_list = CliRunner().invoke(app, ["models", "alpha"])
     assert no_list.exit_code == 0, no_list.output
     assert "no model list available" in no_list.stdout

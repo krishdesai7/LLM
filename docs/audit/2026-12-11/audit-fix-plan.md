@@ -118,10 +118,10 @@ Establish a green check baseline before touching application behavior.
 
 ## Phase 8: Tests & Documentation
 
-- [ ] **Expand test suite**
+- [x] **Expand test suite**
     - Add unit tests for [catalog.py](file:///Users/krish/Developer/LLM/src/llm/catalog.py), [ui.py](file:///Users/krish/Developer/LLM/src/llm/ui.py), streaming `MAX_BYTES` in [test_web.py](file:///Users/krish/Developer/LLM/tests/test_web.py), and core CLI error/flag handling in [test_cli.py](file:///Users/krish/Developer/LLM/tests/test_cli.py).
     - Add fast JS logic unit tests (`node --test`), headless `playwright.webkit` E2E tests for routine runs, and opt-in `selenium` + `safaridriver` smoke tests under a `@pytest.mark.safari` marker for real macOS Safari coverage.
-- [ ] **Sync documentation**
+- [x] **Sync documentation**
     - Update [README.md](file:///Users/krish/Developer/LLM/README.md) (`.env` behavior, hardcoded Kimi/prefix rules, `ask --markdown` stderr behavior, `fallback_key`, `meter.json` & eval default paths, `/m`/`/quit`/`/?`), [repl.py](file:///Users/krish/Developer/LLM/src/llm/repl.py#L262-L274) `_HELP`, [docs/web-access.md](file:///Users/krish/Developer/LLM/docs/web-access.md#L85), and [2026-10-18-chat-gui-design.md](file:///Users/krish/Developer/LLM/docs/superpowers/specs/2026-10-18-chat-gui-design.md).
 
 ---

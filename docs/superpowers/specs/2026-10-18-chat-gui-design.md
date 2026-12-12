@@ -50,9 +50,9 @@ exactly as in the terminal.
 ## Non-goals
 
 No accounts, login, hosting, sharing, or multi-user. No mobile layout. No
-packaged `.app`. No syntax highlighting, code-copy buttons, search across chats,
+packaged `.app`. No syntax highlighting, search across chats,
 chat renaming, export UI, or file/image attachments in v1. No shared history
-with the terminal REPL, which is left completely unchanged.
+with the terminal REPL. (Code-copy buttons on fenced code blocks were added later.)
 
 ## Anti-goals (failure even if it technically works)
 
@@ -69,11 +69,9 @@ with the terminal REPL, which is left completely unchanged.
   over server-sent events using Litestar's SSE support. Robyn and Starlette were
   considered; Litestar chosen once the Python bump below made its wheels
   available.
-- **Python:** lower `requires-python` from `>=3.15` to `>=3.14`. Reason: on
-  3.15, Litestar needs `pyyaml`, which has no 3.15 wheels, forcing a source
-  build that the user's strict `cc` wrapper (`-Werror`) can break. Nothing in
-  the code needs 3.15 (all of `src/` and `tests/` parse under 3.14.8; the tests
-  have not yet been run on 3.14). Regenerate `uv.lock`.
+- **Python:** lower `requires-python` from `>=3.15` to `>=3.14` (initially for
+  Litestar/`pyyaml` wheel availability; 3.15 wheels are now available as well,
+  while `pyproject.toml` keeps `>=3.14` compatibility).
 - **No Node, no build step.** Frontend is plain HTML/CSS/JS served as static
   files.
 - **Markdown:** `marked` for parsing plus `DOMPurify` for sanitising its output
@@ -130,8 +128,10 @@ not as open questions. Krish reviews the list on handover and may reverse any.
 - **Auth details:** the token defends against other websites, not other local
   processes or users on the machine. Send messages with `fetch` streaming over
   POST (not `EventSource`), so no GET endpoint triggers work. Cookie is
-  `SameSite=Strict`, `HttpOnly`. A request with a bad or missing token gets a
-  plain 403 page saying to relaunch `llm gui`.
+  `SameSite=Lax`, `HttpOnly` (allowing external links / top-level reloads to stay
+  signed in while CSRF origins remain blocked by Origin/Host checks on writes).
+  A request with a bad or missing token gets a plain 403 page saying to relaunch
+  `llm gui`.
 - **Reasoning is stored.** Add an optional `reasoning` string (and its
   duration) to `Message`; it is persisted and shown but never sent back to the
   API (`Message.as_param` is unchanged).

@@ -42,7 +42,7 @@ moonshot/kimi-k2 via https://api.moonshot.ai/v1
 
 ## Install
 
-You need [uv](https://docs.astral.sh/uv/) 0.11.30 or later. The project requires Python 3.15 or later, which uv fetches if it's missing.
+You need [uv](https://docs.astral.sh/uv/) 0.11.30 or later. The project targets Python 3.14 or later, which uv fetches if it's missing.
 
 ```shell
 git clone <this repo> && cd llm
@@ -110,7 +110,7 @@ Options:
 | `--offset N`, `--chars N` | fetch          | Start position, and characters per part.                    |
 | `--find TEXT`             | fetch          | Show matching passages, as `find_in_page` does.             |
 
-`ask` without `-m` uses `default_model` from the config, and exits with an error if none is set. For `ask`, tool calls and notices go to stderr, so stdout carries only the answer.
+`ask` without `-m` uses `default_model` from the config, and exits with an error if none is set. For `ask` (both streaming and `--markdown`), tool calls and notices go to stderr, so stdout carries only the answer.
 
 ## Choosing a model
 
@@ -118,7 +118,7 @@ A model spec resolves in this order:
 
 1. An alias from your config, for example `kimi` → `moonshot/kimi-k2`.
 2. An explicit pair, for example `groq/llama-3.3-70b`.
-3. A known id prefix, for example `kimi-k3` → moonshot, `claude-*` → anthropic, `gpt-*`/`o1`/`o3`/`o4` → openai, `deepseek*`, `grok*`, `glm-*`, `gemini-*`, `mistral*`, `sonar*`.
+3. A known id prefix, for example `kimi-k3` → moonshot, `claude-*` → anthropic, `gpt-*`/`chatgpt*`/`o1`/`o3`/`o4` → openai, `deepseek*`, `grok*`, `glm-*`, `gemini-*`, `mistral*`, `sonar*`.
 
 To check a spec without sending a request:
 
@@ -131,7 +131,7 @@ kimi-k3 →
   api_key   MOONSHOT_API_KEY (set)
 ```
 
-No model ids are hardcoded. The picker lists what each provider returns from `GET /models`, cached for 24 hours:
+No static model catalog is maintained: the picker lists what each provider returns from `GET /models`, cached for 24 hours. Only provider prefix hints and Moonshot's `reasoning_replay` model-id rules are built into `src/llm/registry.py`.
 
 ```shell
 uv run llm models                # every provider you have a key for
@@ -143,19 +143,20 @@ uv run llm models --refresh      # bypass the cache
 
 In-chat commands:
 
-| Command           | Effect                                                                |
-| ----------------- | --------------------------------------------------------------------- |
-| `/model [spec]`   | Switch model, keeping the history. With no argument, open the picker. |
-| `/system [text]`  | Show or set the system prompt.                                        |
-| `/clear` (`/new`) | Forget the conversation so far, including research notes.             |
-| `/history`        | Replay the conversation.                                              |
-| `/save [path]`    | Write the transcript as markdown.                                     |
-| `/web`            | Toggle web search and page fetching.                                  |
-| `/depth [level]`  | Show or set the research depth: quick, normal or research.            |
-| `/markdown`       | Toggle rendered markdown or live streaming.                           |
-| `/temp 0.7`       | Set the sampling temperature.                                         |
-| `/providers`      | Show which providers have keys.                                       |
-| `/help`, `/exit`  | Help, or quit (<kbd>Ctrl</kbd>+<kbd>D</kbd> also quits).              |
+| Command                  | Effect                                                                |
+| ------------------------ | --------------------------------------------------------------------- |
+| `/model [spec]` (`/m`)   | Switch model, keeping the history. With no argument, open the picker. |
+| `/system [text]`         | Show or set the system prompt.                                        |
+| `/clear` (`/new`)        | Forget the conversation so far, including research notes.             |
+| `/history`               | Replay the conversation (including tool calls).                       |
+| `/save [path]`           | Write the transcript as markdown.                                     |
+| `/web`                   | Toggle web search and page fetching.                                  |
+| `/depth [level]`         | Show or set the research depth: quick, normal or research.            |
+| `/markdown`              | Toggle rendered markdown or live streaming.                           |
+| `/temp [N\|off]`         | Show, set, or unset (`off`/`default`) the sampling temperature.       |
+| `/providers`             | Show which providers have keys.                                       |
+| `/help` (`/?`)           | Show in-chat help.                                                    |
+| `/exit` (`/quit`)        | Quit (<kbd>Ctrl</kbd>+<kbd>D</kbd> also quits).                       |
 
 <kbd>Enter</kbd> sends. <kbd>Alt</kbd>+<kbd>Enter</kbd> (or <kbd>Esc</kbd> then <kbd>Enter</kbd>) inserts a newline. Typed input is remembered across sessions.
 
@@ -305,7 +306,9 @@ r1 = "deepseek/deepseek-reasoner"
 env_var = "INTERNAL_API_KEY"
 base_url = "https://llm.internal.example.com/v1"
 label = "Internal"
-headers = { "X-Title" = "llm-cli" }   # optional extra request headers
+# fallback_key = "local"                  # optional placeholder if no API key is needed
+headers = { "X-Title" = "llm-cli" }       # optional extra request headers
+# reasoning_replay = [["kimi-", "turn"]]  # optional: "all" or "turn" replay rules
 ```
 
 Aliases appear at the top of the picker. Custom providers behave exactly like the built-ins, including live model listing.
@@ -336,14 +339,15 @@ Aliases appear at the top of the picker. Custom providers behave exactly like th
 
 ## Files
 
-| What                | Where (default)                                                          |
-| ------------------- | ------------------------------------------------------------------------ |
-| Config              | `$XDG_CONFIG_HOME/llm/config.toml` (`~/.config/llm/…`), or `$LLM_CONFIG` |
-| Typed-input history | `$XDG_STATE_HOME/llm/history` (`~/.local/state/llm/history`)             |
-| GUI chats           | `$XDG_DATA_HOME/llm/chats/` (`~/.local/share/llm/chats/`)                |
-| Eval recordings     | `$XDG_STATE_HOME/llm/evals/cassettes/<suite>/`                           |
-| Eval results        | `$XDG_STATE_HOME/llm/evals/runs/`                                        |
-| Model-list cache    | `$XDG_CACHE_HOME/llm/models/` (`~/.cache/llm/models/`)                   |
+| What                | Where (default)                                                                   |
+| ------------------- | --------------------------------------------------------------------------------- |
+| Config              | `$XDG_CONFIG_HOME/llm/config.toml` (`~/.config/llm/…`), or `$LLM_CONFIG`          |
+| Typed-input history | `$XDG_STATE_HOME/llm/history` (`~/.local/state/llm/history`)                      |
+| GUI chats           | `$XDG_DATA_HOME/llm/chats/` (`~/.local/share/llm/chats/`)                         |
+| Cost meter          | `$XDG_DATA_HOME/llm/chats/meter.json` (`~/.local/share/llm/chats/meter.json`)     |
+| Eval recordings     | `$XDG_STATE_HOME/llm/evals/cassettes/<suite>/` (`~/.local/state/llm/evals/…`)     |
+| Eval results        | `$XDG_STATE_HOME/llm/evals/runs/` (`~/.local/state/llm/evals/runs/`)              |
+| Model-list cache    | `$XDG_CACHE_HOME/llm/models/` (`~/.cache/llm/models/`)                            |
 
 ## More
 

@@ -100,7 +100,9 @@ def test_pick_model_handles_empty_ready_alias_custom_back_and_abort(
     provider_picks = iter([ui._BACK, None])
     monkeypatch.setattr(ui, "_pick_source", lambda _r: next(source_picks))
     monkeypatch.setattr(ui, "_select", lambda *_a, **_kw: next(provider_picks))
-    monkeypatch.setattr(ui.questionary, "text", lambda *_a, **_kw: _Answer("  custom/x  "))
+    monkeypatch.setattr(
+        ui.questionary, "text", lambda *_a, **_kw: _Answer("  custom/x  ")
+    )
 
     assert ui.pick_model(reg) == "p/fast-1"
     assert ui.pick_model(reg) == "custom/x"
@@ -122,7 +124,7 @@ def test_search_status_and_tables(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "nonexistent" in ui.search_status()
 
     monkeypatch.setenv("LLM_SEARCH_BACKEND", "tavily")
-    console = Console(width=120, record=True)
+    console = Console(theme=ui._THEME, width=120, record=True)
     console.print(ui.search_table())
     search_rendered = console.export_text()
     assert "←active" in search_rendered
@@ -135,7 +137,7 @@ def test_search_status_and_tables(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BETA_KEY", raising=False)
     reg = Registry(providers={"beta": p_missing, "alpha": p_ready}, aliases={})
 
-    table_console = Console(width=120, record=True)
+    table_console = Console(theme=ui._THEME, width=120, record=True)
     table_console.print(ui.providers_table(reg))
     prov_rendered = table_console.export_text()
     assert prov_rendered.index("alpha") < prov_rendered.index("beta")

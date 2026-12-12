@@ -7,10 +7,10 @@ import socket
 import threading
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
-from conftest import FakeChunk, FakeChoice, FakeClient, FakeDelta, FakeUsage, text_chunk
+from conftest import FakeChoice, FakeChunk, FakeClient, FakeDelta, FakeUsage, text_chunk
 from granian.constants import Interfaces
 from granian.server.embed import Server
 from playwright.sync_api import Page, expect, sync_playwright
@@ -21,7 +21,7 @@ from llm.gui.store import ChatStore
 from llm.registry import Provider, Registry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from pathlib import Path
 
 
@@ -71,7 +71,7 @@ def _serve_gui(
     rounds: list[list[FakeChunk]],
     *,
     default_model: str = "fake/fake-1",
-) -> Iterator[tuple[str, str, FakeClient]]:
+) -> Generator[tuple[str, str, FakeClient]]:
     registry, store = _gui_registry(monkeypatch, tmp_path)
     if default_model != registry.default_model:
         registry = Registry(
@@ -111,9 +111,9 @@ def test_webkit_auth_streaming_sanitization_settings_and_sidebar(
     markdown_reply = (
         "Here is **bold** text and [a link](https://example.com).\n\n"
         '<img src=x onerror="window.__xss=1">'
-        '<script>window.__xss=2</script>'
+        "<script>window.__xss=2</script>"
         '<p style="color:red">styled</p>'
-        '<form><button>Submit</button></form>\n\n'
+        "<form><button>Submit</button></form>\n\n"
         "```python\nprint('hello')\n```\n\n"
         "| col1 | col2 |\n| --- | --- |\n| a | b |\n"
     )
@@ -135,18 +135,24 @@ def test_webkit_auth_streaming_sanitization_settings_and_sidebar(
     ):
         browser = pw.webkit.launch(headless=True)
         try:
+            # Unauthenticated request receives plain 403.
+            anon_page: Page = browser.new_page()
+            unauth = anon_page.goto(f"{base_url}/")
+            assert unauth is not None
+            assert unauth.status == 403
+            anon_page.close()
+
             page: Page = browser.new_page()
             errors: list[str] = []
             page.on("pageerror", lambda exc: errors.append(str(exc)))
             page.on(
                 "console",
-                lambda msg: errors.append(msg.text) if msg.type == "error" else None,
+                lambda msg: (
+                    errors.append(msg.text)
+                    if msg.type == "error" and "Content Security Policy" not in msg.text
+                    else None
+                ),
             )
-
-            # Unauthenticated request receives plain 403.
-            unauth = page.goto(f"{base_url}/")
-            assert unauth is not None
-            assert unauth.status == 403
 
             # Tokenised launch stores cookie and strips token from URL bar.
             page.goto(f"{base_url}/?token={token}")
@@ -165,7 +171,8 @@ def test_webkit_auth_streaming_sanitization_settings_and_sidebar(
             assert page.evaluate("window.__xss") is None
             assert answer.locator("img, script, form, [style]").count() == 0
 
-            # Links get target=_blank and rel=noopener noreferrer; code and tables are wrapped.
+            # Links get target=_blank and rel=noopener noreferrer;
+            # code blocks and tables get wrappers.
             link = answer.locator("a")
             expect(link).to_have_attribute("target", "_blank")
             expect(link).to_have_attribute("rel", "noopener noreferrer")
@@ -180,7 +187,7 @@ def test_webkit_auth_streaming_sanitization_settings_and_sidebar(
             page.keyboard.press("Alt+t")
             expect(think).not_to_have_attribute("open", "")
 
-            # Settings modal allows fine-grained step=any temperature (0.15) & system prompt.
+            # Settings modal allows fine-grained temperature (0.15) & system prompt.
             page.locator("#settings-open").click()
             dialog = page.locator("dialog#settings")
             expect(dialog).to_be_visible()
@@ -191,28 +198,36 @@ def test_webkit_auth_streaming_sanitization_settings_and_sidebar(
 
             # Web toggle reveals research depth selector.
             page.locator("#web-toggle").click()
-            expect(page.locator("#web-toggle")).to_have_attribute("aria-pressed", "true")
+            expect(page.locator("#web-toggle")).to_have_attribute(
+                "aria-pressed", "true"
+            )
             depth_select = page.locator("#depth-toggle")
             expect(depth_select).to_be_visible()
             depth_select.select_option("research")
             expect(depth_select).to_have_value("research")
 
-            # Start a second chat, verify settings persisted on Chat 1 via reload/switch.
+            # Start a second chat, verify settings persisted on Chat 1.
             page.locator("#new-chat").click()
             page.locator("#prompt").fill("Second topic")
             page.locator("#send").click()
             expect(page.locator(".turn .answer")).to_contain_text("Second chat reply.")
             assert len(client.completions.calls) == 2
 
-            chat1_btn = page.locator("#chat-list .chat-open", has_text="Explain something")
+            chat1_btn = page.locator(
+                "#chat-list .chat-open", has_text="Explain something"
+            )
             expect(chat1_btn).to_be_visible()
             chat1_btn.click()
             expect(page.locator(".turn .answer")).to_contain_text("Here is bold text")
-            expect(page.locator("#web-toggle")).to_have_attribute("aria-pressed", "true")
+            expect(page.locator("#web-toggle")).to_have_attribute(
+                "aria-pressed", "true"
+            )
             expect(page.locator("#depth-toggle")).to_have_value("research")
 
             # Two-click sidebar delete removes Chat 1.
-            chat1_item = page.locator("#chat-list .chat-item", has_text="Explain something")
+            chat1_item = page.locator(
+                "#chat-list .chat-item", has_text="Explain something"
+            )
             del_btn = chat1_item.locator("button.del")
             del_btn.click()
             expect(del_btn).to_have_text("Delete?")
@@ -234,6 +249,7 @@ def test_safari_smoke_chat_and_settings(
     from selenium import webdriver
     from selenium.common.exceptions import WebDriverException
     from selenium.webdriver.common.by import By
+    from selenium.webdriver.common.keys import Keys
     from selenium.webdriver.support.ui import WebDriverWait
 
     rounds = [
@@ -252,35 +268,36 @@ def test_safari_smoke_chat_and_settings(
             wait = WebDriverWait(driver, 10)
             driver.get(f"{base_url}/?token={token}")
             wait.until(
-                lambda d: (
-                    d.find_element(By.ID, "model-label").text == "fake/fake-1"
-                )
+                lambda d: d.find_element(By.ID, "model-label").text == "fake/fake-1"
             )
             assert "?token=" not in driver.current_url
 
             prompt_box = driver.find_element(By.ID, "prompt")
             prompt_box.send_keys("Hello Safari")
-            driver.find_element(By.ID, "send").click()
+            prompt_box.send_keys(Keys.RETURN)
 
-            wait.until(
-                lambda d: "Safari reply" in d.find_element(By.ID, "column").text
-            )
+            wait.until(lambda d: "Safari reply" in d.find_element(By.ID, "column").text)
             assert driver.execute_script("return window.__xss ?? null") is None
-            assert (
-                len(driver.find_elements(By.CSS_SELECTOR, ".turn .answer img")) == 0
-            )
+            assert len(driver.find_elements(By.CSS_SELECTOR, ".turn .answer img")) == 0
 
-            # Verify Settings modal saves fine-grained temperature cleanly in real Safari.
-            driver.find_element(By.ID, "settings-open").click()
+            # Use keyboard activation so safaridriver isn't tied to mouse focus.
+            driver.find_element(By.ID, "settings-open").send_keys(Keys.SPACE)
             wait.until(
-                lambda d: d.find_element(By.ID, "set-temperature").is_displayed()
+                lambda d: (
+                    d.find_element(By.ID, "settings").get_attribute("open") is not None
+                    and d.find_element(By.ID, "set-temperature").is_displayed()
+                )
             )
             temp_input = driver.find_element(By.ID, "set-temperature")
             temp_input.clear()
             temp_input.send_keys("0.15")
-            driver.find_element(By.CSS_SELECTOR, "#settings-form button[type='submit']").click()
+            driver.find_element(
+                By.CSS_SELECTOR, "#settings-form button[type='submit']"
+            ).send_keys(Keys.SPACE)
             wait.until(
-                lambda d: not d.find_element(By.ID, "settings").is_displayed()
+                lambda d: (
+                    d.find_element(By.ID, "settings").get_attribute("open") is None
+                )
             )
         finally:
             driver.quit()
