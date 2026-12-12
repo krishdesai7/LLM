@@ -79,35 +79,35 @@ uv run llm gui                  # chat in the browser
 uv run llm init                 # write a starter config
 ```
 
-| Command                  | What it does                                                         |
-| ------------------------ | -------------------------------------------------------------------- |
-| `chat`                   | Interactive chat. This is the default when no command is given.      |
-| `ask [PROMPT…]`          | One-shot prompt. Piped stdin is appended to the prompt.              |
-| `gui`                    | Browser chat on `127.0.0.1`. See [Chat GUI](#chat-gui).              |
-| `models [PROVIDER]`      | List the models each provider serves now (24 h cache).               |
-| `providers`              | Providers, env vars, base URLs, key status, aliases and config path. |
-| `resolve SPEC`           | Show how a model name maps to a provider, without sending a request. |
-| `web [QUERY…]`           | Show the search backends, or run a search.                           |
-| `fetch URL`              | Print a page as the model would see it.                              |
-| `eval -m MODEL …`        | Run the research eval. See [Evals](#evals).                          |
-| `init`                   | Write a starter config file. Refuses to overwrite an existing one.   |
-| `clear-cache`            | Drop the cached model lists.                                         |
+| Command             | What it does                                                         |
+| ------------------- | -------------------------------------------------------------------- |
+| `chat`              | Interactive chat. This is the default when no command is given.      |
+| `ask [PROMPT…]`     | One-shot prompt. Piped stdin is appended to the prompt.              |
+| `gui`               | Browser chat on `127.0.0.1`. See [Chat GUI](#chat-gui).              |
+| `models [PROVIDER]` | List the models each provider serves now (24 h cache).               |
+| `providers`         | Providers, env vars, base URLs, key status, aliases and config path. |
+| `resolve SPEC`      | Show how a model name maps to a provider, without sending a request. |
+| `web [QUERY…]`      | Show the search backends, or run a search.                           |
+| `fetch URL`         | Print a page as the model would see it.                              |
+| `eval -m MODEL …`   | Run the research eval. See [Evals](#evals).                          |
+| `init`              | Write a starter config file. Refuses to overwrite an existing one.   |
+| `clear-cache`       | Drop the cached model lists.                                         |
 
 Options:
 
-| Option                       | Commands         | Meaning                                                    |
-| ---------------------------- | ---------------- | ---------------------------------------------------------- |
-| `-m, --model SPEC`           | chat, ask, gui   | Alias, `provider/model` or known model id. Omit to pick.   |
-| `-s, --system TEXT`          | chat, ask        | System prompt, added after the built-in preamble.          |
-| `-t, --temperature N`        | chat, ask        | Sampling temperature.                                      |
-| `--web / --no-web`           | chat, ask        | Let the model search and fetch pages. Default off.         |
-| `--markdown / --stream`      | chat, ask        | Render the reply as markdown once complete. Default stream.|
-| `--no-reasoning`             | chat             | Hide streamed reasoning traces.                            |
-| `--port N`                   | gui              | Port on 127.0.0.1. Default 8765.                           |
-| `--no-open`                  | gui              | Print the link instead of opening a browser.               |
-| `--refresh`                  | models           | Bypass the 24 h cache.                                     |
-| `--offset N`, `--chars N`    | fetch            | Start position, and characters per part.                   |
-| `--find TEXT`                | fetch            | Show matching passages, as `find_in_page` does.            |
+| Option                    | Commands       | Meaning                                                     |
+| ------------------------- | -------------- | ----------------------------------------------------------- |
+| `-m, --model SPEC`        | chat, ask, gui | Alias, `provider/model` or known model id. Omit to pick.    |
+| `-s, --system TEXT`       | chat, ask      | System prompt, added after the built-in preamble.           |
+| `-t, --temperature N`     | chat, ask      | Sampling temperature.                                       |
+| `--web / --no-web`        | chat, ask      | Let the model search and fetch pages. Default off.          |
+| `--markdown / --stream`   | chat, ask      | Render the reply as markdown once complete. Default stream. |
+| `--no-reasoning`          | chat           | Hide streamed reasoning traces.                             |
+| `--port N`                | gui            | Port on 127.0.0.1. Default 8765.                            |
+| `--no-open`               | gui            | Print the link instead of opening a browser.                |
+| `--refresh`               | models         | Bypass the 24 h cache.                                      |
+| `--offset N`, `--chars N` | fetch          | Start position, and characters per part.                    |
+| `--find TEXT`             | fetch          | Show matching passages, as `find_in_page` does.             |
 
 `ask` without `-m` uses `default_model` from the config, and exits with an error if none is set. For `ask`, tool calls and notices go to stderr, so stdout carries only the answer.
 
@@ -142,18 +142,18 @@ uv run llm models --refresh      # bypass the cache
 
 In-chat commands:
 
-| Command            | Effect                                                           |
-| ------------------ | ---------------------------------------------------------------- |
-| `/model [spec]`    | Switch model, keeping the history. With no argument, open the picker. |
-| `/system [text]`   | Show or set the system prompt.                                   |
-| `/clear` (`/new`)  | Forget the conversation so far, including research notes.        |
-| `/history`         | Replay the conversation.                                         |
-| `/save [path]`     | Write the transcript as markdown.                                |
-| `/web`             | Toggle web search and page fetching.                             |
-| `/markdown`        | Toggle rendered markdown or live streaming.                      |
-| `/temp 0.7`        | Set the sampling temperature.                                    |
-| `/providers`       | Show which providers have keys.                                  |
-| `/help`, `/exit`   | Help, or quit (<kbd>Ctrl</kbd>+<kbd>D</kbd> also quits).         |
+| Command           | Effect                                                                |
+| ----------------- | --------------------------------------------------------------------- |
+| `/model [spec]`   | Switch model, keeping the history. With no argument, open the picker. |
+| `/system [text]`  | Show or set the system prompt.                                        |
+| `/clear` (`/new`) | Forget the conversation so far, including research notes.             |
+| `/history`        | Replay the conversation.                                              |
+| `/save [path]`    | Write the transcript as markdown.                                     |
+| `/web`            | Toggle web search and page fetching.                                  |
+| `/markdown`       | Toggle rendered markdown or live streaming.                           |
+| `/temp 0.7`       | Set the sampling temperature.                                         |
+| `/providers`      | Show which providers have keys.                                       |
+| `/help`, `/exit`  | Help, or quit (<kbd>Ctrl</kbd>+<kbd>D</kbd> also quits).              |
 
 <kbd>Enter</kbd> sends. <kbd>Alt</kbd>+<kbd>Enter</kbd> (or <kbd>Esc</kbd> then <kbd>Enter</kbd>) inserts a newline. Typed input is remembered across sessions.
 
@@ -260,16 +260,16 @@ uv run llm eval -m kimi-k3 --no-delegate         # without sub-agents
 uv run llm eval my-suite.toml -m kimi-k3         # your own tasks
 ```
 
-| Option          | Meaning                                                       |
-| --------------- | ------------------------------------------------------------- |
-| `-m, --model`   | Model to evaluate. Required; repeat it for more models.       |
-| `SUITE`         | A suite file. Default: `src/llm/evals/research.toml`.         |
-| `--task ID`     | Run only this task. Repeat it for more tasks.                 |
-| `--runs N`      | Runs per task. Default 1.                                     |
-| `--offline`     | Use only recorded pages and searches.                         |
+| Option          | Meaning                                                                  |
+| --------------- | ------------------------------------------------------------------------ |
+| `-m, --model`   | Model to evaluate. Required; repeat it for more models.                  |
+| `SUITE`         | A suite file. Default: `src/llm/evals/research.toml`.                    |
+| `--task ID`     | Run only this task. Repeat it for more tasks.                            |
+| `--runs N`      | Runs per task. Default 1.                                                |
+| `--offline`     | Use only recorded pages and searches.                                    |
 | `--record`      | Record every page and search afresh. Can't be combined with `--offline`. |
-| `--no-delegate` | Run without sub-agents.                                       |
-| `--budget N`    | Tool calls per task.                                          |
+| `--no-delegate` | Run without sub-agents.                                                  |
+| `--budget N`    | Tool calls per task.                                                     |
 
 The built-in suite's task ids are `python-releases`, `package-licenses`, `teapot`, `walrus`, `re-flags`, `database-licenses` and `nyc-italian-vegetarian`. Their checks are settled facts that take real agentic work to collect: fanning out over several sources, reading long pages, chasing one fact across two documents. Each check is a list of regular expressions, and a match for any of them in the final answer counts. `forbid` checks flag wrong claims. `nyc-italian-vegetarian`, the r/FoodNYC fan-out this harness was built for, has no checks because its right answer changes over time. Judge that task by how the run went and by reading its answer.
 
@@ -307,23 +307,23 @@ Aliases appear at the top of the picker. Custom providers behave exactly like th
 
 ### Built-in providers
 
-| Provider     | Key variable         |
-| ------------ | -------------------- |
-| `openai`     | `OPENAI_API_KEY`     |
-| `anthropic`  | `ANTHROPIC_API_KEY`  |
-| `google`     | `GEMINI_API_KEY`     |
-| `moonshot`   | `MOONSHOT_API_KEY`   |
-| `deepseek`   | `DEEPSEEK_API_KEY`   |
-| `xai`        | `XAI_API_KEY`        |
-| `zai`        | `ZAI_API_KEY`        |
-| `mistral`    | `MISTRAL_API_KEY`    |
-| `groq`       | `GROQ_API_KEY`       |
-| `cerebras`   | `CEREBRAS_API_KEY`   |
-| `together`   | `TOGETHER_API_KEY`   |
-| `fireworks`  | `FIREWORKS_API_KEY`  |
-| `deepinfra`  | `DEEPINFRA_API_KEY`  |
-| `perplexity` | `PERPLEXITY_API_KEY` |
-| `openrouter` | `OPENROUTER_API_KEY` |
+| Provider     | Key variable                    |
+| ------------ | ------------------------------- |
+| `openai`     | `OPENAI_API_KEY`                |
+| `anthropic`  | `ANTHROPIC_API_KEY`             |
+| `google`     | `GEMINI_API_KEY`                |
+| `moonshot`   | `MOONSHOT_API_KEY`              |
+| `deepseek`   | `DEEPSEEK_API_KEY`              |
+| `xai`        | `XAI_API_KEY`                   |
+| `zai`        | `ZAI_API_KEY`                   |
+| `mistral`    | `MISTRAL_API_KEY`               |
+| `groq`       | `GROQ_API_KEY`                  |
+| `cerebras`   | `CEREBRAS_API_KEY`              |
+| `together`   | `TOGETHER_API_KEY`              |
+| `fireworks`  | `FIREWORKS_API_KEY`             |
+| `deepinfra`  | `DEEPINFRA_API_KEY`             |
+| `perplexity` | `PERPLEXITY_API_KEY`            |
+| `openrouter` | `OPENROUTER_API_KEY`            |
 | `ollama`     | none needed (`localhost:11434`) |
 | `lmstudio`   | none needed (`localhost:1234`)  |
 
@@ -331,14 +331,14 @@ Aliases appear at the top of the picker. Custom providers behave exactly like th
 
 ## Files
 
-| What                       | Where (default)                                              |
-| -------------------------- | ------------------------------------------------------------ |
-| Config                     | `$XDG_CONFIG_HOME/llm/config.toml` (`~/.config/llm/…`), or `$LLM_CONFIG` |
-| Typed-input history        | `$XDG_STATE_HOME/llm/history` (`~/.local/state/llm/history`) |
-| GUI chats                  | `$XDG_DATA_HOME/llm/chats/` (`~/.local/share/llm/chats/`)    |
-| Eval recordings            | `$XDG_STATE_HOME/llm/evals/cassettes/<suite>/`               |
-| Eval results               | `$XDG_STATE_HOME/llm/evals/runs/`                            |
-| Model-list cache           | `$XDG_CACHE_HOME/llm/models/` (`~/.cache/llm/models/`)       |
+| What                | Where (default)                                                          |
+| ------------------- | ------------------------------------------------------------------------ |
+| Config              | `$XDG_CONFIG_HOME/llm/config.toml` (`~/.config/llm/…`), or `$LLM_CONFIG` |
+| Typed-input history | `$XDG_STATE_HOME/llm/history` (`~/.local/state/llm/history`)             |
+| GUI chats           | `$XDG_DATA_HOME/llm/chats/` (`~/.local/share/llm/chats/`)                |
+| Eval recordings     | `$XDG_STATE_HOME/llm/evals/cassettes/<suite>/`                           |
+| Eval results        | `$XDG_STATE_HOME/llm/evals/runs/`                                        |
+| Model-list cache    | `$XDG_CACHE_HOME/llm/models/` (`~/.cache/llm/models/`)                   |
 
 ## More
 
