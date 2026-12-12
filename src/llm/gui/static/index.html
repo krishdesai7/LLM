@@ -1,15 +1,17 @@
 <!doctype html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+    content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="color-scheme" content="light dark">
   <title>llm</title>
   <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/style.css">
 </head>
+
 <body>
   <div class="app">
     <aside class="side">
@@ -25,13 +27,18 @@
         <button type="button" class="model" id="model-label" title="Chat settings"></button>
         <div class="tools">
           <span class="cost" id="cost" hidden></span>
-          <button type="button" class="chip" id="web-toggle" aria-pressed="false" title="Let the model search the web"></button>
-          <button type="button" class="chip" id="thinking-toggle" title="Expand or collapse all thinking (Alt+T)">Thinking</button>
-          <button type="button" class="chip" id="settings-open" title="Model, system prompt, temperature">Settings</button>
-          <button type="button" class="theme-toggle" id="theme-toggle" title="Light or dark" aria-label="Switch between light and dark">◐</button>
+          <button type="button" class="chip" id="web-toggle" aria-pressed="false"
+            title="Let the model search the web"></button>
+          <button type="button" class="chip" id="thinking-toggle"
+            title="Expand or collapse all thinking (Alt+T)">Thinking</button>
+          <button type="button" class="chip" id="settings-open"
+            title="Model, system prompt, temperature">Settings</button>
+          <button type="button" class="theme-toggle" id="theme-toggle" title="Light or dark"
+            aria-label="Switch between light and dark">◐</button>
         </div>
       </header>
 
+      <div class="notice bad" id="login-notice" role="alert" hidden></div>
       <div class="flash" id="flash" role="status" hidden></div>
       <div class="notice" id="redlib-notice" role="status" hidden></div>
 
@@ -82,4 +89,5 @@
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
+
 </html>

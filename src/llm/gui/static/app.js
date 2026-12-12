@@ -27,6 +27,7 @@ const els = {
   settingsOpen: $("settings-open"),
   theme: $("theme-toggle"),
   flash: $("flash"),
+  login: $("login-notice"),
   redlib: $("redlib-notice"),
   box: $("messages"),
   column: $("column"),
@@ -132,7 +133,22 @@ async function request(method, path, body) {
   return response;
 }
 
+// The server's guard refuses every request once this page's login cookie is gone or stale,
+// whatever the request was for, so say that once instead of letting each feature blame itself.
+const LOGIN_LOST = "The server refused this page's login";
+
+function loginLost() {
+  els.login.textContent =
+    "This page has lost its login, so the server refuses everything it asks. " +
+    "Open the link that llm gui printed in the terminal again.";
+  els.login.hidden = false;
+}
+
 async function apiError(response) {
+  if (response.status === 403) {
+    loginLost();
+    return new ApiError(403, LOGIN_LOST);
+  }
   let detail = `${response.status} ${response.statusText}`;
   try {
     const data = await response.json();
@@ -320,7 +336,7 @@ async function readEvents(body, onEvent) {
   const decoder = new TextDecoder();
   let buffer = "";
   let sawDone = false;
-  for (;;) {
+  for (; ;) {
     const { value, done } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
@@ -492,7 +508,15 @@ async function stop() {
   try {
     await request("POST", `/api/chats/${encodeURIComponent(state.chat.id)}/stop`);
   } catch (error) {
-    flash(error.message);
+    // It can't be stopped from here, so at least stop showing it rather than leave Stop dead.
+    const turn = state.turn;
+    detach();
+    const fate = error.status === 403
+      ? "The server cancels it within 15 seconds, since this page can no longer check in."
+      : "It may still be running on the server.";
+    const note = `Couldn't stop this reply (${error.message}), so it is no longer shown here. ${fate}`;
+    if (turn) keepingPinned(() => turn.error(note));
+    else flash(note);
   }
 }
 
@@ -601,7 +625,10 @@ async function refreshReddit() {
   try {
     state.reddit = await getJSON("/api/reddit");
   } catch (error) {
-    state.reddit = { state: "error", base: null, message: `Could not check whether Redlib is running: ${error.message}` };
+    // A lost login has its own notice; it says nothing about Redlib.
+    state.reddit = error.status === 403
+      ? null
+      : { state: "error", base: null, message: `Could not check whether Redlib is running: ${error.message}` };
   }
   updateHeader();
 }
@@ -772,7 +799,7 @@ document.addEventListener("keydown", (event) => {
 // -- start --------------------------------------------------------------------------------
 
 function heartbeat() {
-  request("POST", "/api/heartbeat", { owner: OWNER }).catch(() => {});
+  request("POST", "/api/heartbeat", { owner: OWNER }).catch(() => { });
 }
 
 async function start() {
