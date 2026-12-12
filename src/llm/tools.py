@@ -21,13 +21,14 @@ these per turn, so you can see how much a model leaned on them.
 from __future__ import annotations
 
 import difflib
+import inspect
 import json
 import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
-from . import ledger, repair, web
+from . import ledger, reddit, repair, web
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -48,12 +49,12 @@ HOST_BLOCK_LIMIT: Final[int] = 2
 MAX_TRIES: Final[int] = 2
 #: Failed calls in a row before the model is told to change approach.
 STALL_AFTER: Final[int] = 3
-#: Searches in a row, with no page read or note taken, that earn a nudge to
-#: read what was found or answer. Searching over and over without opening
-#: anything is how a turn spirals while every call "succeeds".
+#: Searches in a row, with no page read, that earn a nudge to read what was
+#: found or answer. Searching over and over without opening anything is how a
+#: turn spirals while every call "succeeds".
 SEARCH_STREAK: Final[int] = 8
 #: Successful calls that use what was found, and so end a run of searches.
-_READS: Final[frozenset[str]] = frozenset({"fetch_url", "find_in_page", "record"})
+_READS: Final[frozenset[str]] = frozenset({"fetch_url", "find_in_page"})
 
 
 class ToolInputError(Exception):
@@ -105,6 +106,10 @@ def _example(name: str, kind: str | None) -> Any:
             return 1.5
         case "boolean":
             return True
+        case "array":
+            return ["example"]
+        case "object":
+            return {}
     if "url" in name:
         return "https://example.com/page"
     return "search terms" if "query" in name else "text"
@@ -139,11 +144,19 @@ class _Attempt:
 
 
 @dataclass(slots=True)
+class _InFlight:
+    """Signal held under ``_Memory.inflight`` while a call is running."""
+
+    done: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass(slots=True)
 class _Memory:
     """What a box has tried, shared with the boxes of its sub-agents."""
 
     seen: dict[str, _Attempt] = field(default_factory=dict)
     blocks: dict[str, list[int]] = field(default_factory=dict)
+    inflight: dict[str, _InFlight] = field(default_factory=dict)
     count: int = 0
     #: sub-agents call from their own threads
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -152,6 +165,7 @@ class _Memory:
         with self.lock:
             self.seen.clear()
             self.blocks.clear()
+            self.inflight.clear()
             self.count = 0
 
 
@@ -159,20 +173,26 @@ class ToolBox:
     """The set of tools offered on a request, and the dispatcher for them."""
 
     def __init__(
-        self, tools: Iterable[Tool] = (), *, memory: _Memory | None = None
+        self,
+        tools: Iterable[Tool] = (),
+        *,
+        memory: _Memory | None = None,
+        pages: web.Pages | None = None,
     ) -> None:
         self._tools = {tool.name: tool for tool in tools}
         self._memory = memory or _Memory()
+        self._pages = pages
         self._failures: list[str] = []
-        #: searches since this box last read a page or took a note
+        #: searches since this box last read a page
         self._searches = 0
         #: what the box did to keep the model on track, this turn
         self.events: Counter[str] = Counter()
 
-    def child(self) -> ToolBox:
-        """A box for a sub-agent: the same tools, and the same memory of what
-        failed and which sites block, but its own counts."""
-        return ToolBox(self._tools.values(), memory=self._memory)
+    def child(self, *, exclude: Iterable[str] = ()) -> ToolBox:
+        """A box for a sub-agent: shared failure/block memory, own turn counts."""
+        skip = set(exclude)
+        kept = [tool for tool in self._tools.values() if tool.name not in skip]
+        return ToolBox(kept, memory=self._memory, pages=self._pages)
 
     def __bool__(self) -> bool:
         return bool(self._tools)
@@ -265,35 +285,86 @@ class ToolBox:
             return f"Error: arguments were not valid JSON ({exc}).\n{tool.usage()}"
         if repaired:
             self.events["repaired"] += 1
-        key = _call_key(known, kwargs)
+        key = _call_key(tool, kwargs)
         url = kwargs.get("url")
-        host = web.host_of(url) if isinstance(url, str) else None
-        with self._memory.lock:
-            earlier = self._memory.seen.get(key)
-            blocks = list(self._memory.blocks.get(host, [])) if host else []
-        if earlier is not None and not earlier.may_retry:
-            self.events["refused"] += 1
-            return earlier.repeat()
-        if len(blocks) >= HOST_BLOCK_LIMIT:
-            self.events["refused"] += 1
-            numbers = ", ".join(f"#{n}" for n in blocks)
-            return (
-                f"Error: not run. {host} blocked calls {numbers}, so it will "
-                "block this one too. Get this information from a different site."
-            )
-        output, error = _run(tool, kwargs)
-        attempt = _Attempt(
-            number=number,
-            output=output,
-            failed=output.startswith("Error:"),
-            retryable=isinstance(error, web.FetchError) and error.retryable,
-            tries=earlier.tries + 1 if earlier else 1,
+        host = _block_host(url)
+        bypass = (
+            self._pages is not None
+            and known in _READS
+            and isinstance(url, str)
+            and self._pages.has(url)
         )
-        with self._memory.lock:
-            self._memory.seen[key] = attempt
-            if host and isinstance(error, web.FetchError) and error.kind == "blocked":
-                self._memory.blocks.setdefault(host, []).append(number)
-        return output
+        slot, earlier, refusal = self._claim_slot(key, host, bypass)
+        if slot is None:
+            return refusal or ""
+        return self._execute_slot(tool, kwargs, key, slot, host, number, earlier)
+
+    def _refusal(
+        self, key: str, host: str | None, bypass_block: bool
+    ) -> tuple[_Attempt | None, str | None]:
+        earlier = self._memory.seen.get(key)
+        if earlier is not None and not earlier.may_retry:
+            return earlier, earlier.repeat()
+        if bypass_block or not host:
+            return earlier, None
+        blocks = self._memory.blocks.get(host, [])
+        if len(blocks) < HOST_BLOCK_LIMIT:
+            return earlier, None
+        numbers = ", ".join(f"#{n}" for n in blocks)
+        return (
+            earlier,
+            f"Error: not run. {host} blocked calls {numbers}, so it will "
+            "block this one too. Get this information from a different site.",
+        )
+
+    def _claim_slot(
+        self, key: str, host: str | None, bypass_block: bool
+    ) -> tuple[_InFlight | None, _Attempt | None, str | None]:
+        while True:
+            with self._memory.lock:
+                active = self._memory.inflight.get(key)
+                if active is None:
+                    earlier, refusal = self._refusal(key, host, bypass_block)
+                    if refusal is not None:
+                        self.events["refused"] += 1
+                        return None, earlier, refusal
+                    slot = _InFlight()
+                    self._memory.inflight[key] = slot
+                    return slot, earlier, None
+            active.done.wait()
+
+    def _execute_slot(
+        self,
+        tool: Tool,
+        kwargs: dict[str, Any],
+        key: str,
+        slot: _InFlight,
+        host: str | None,
+        number: int,
+        earlier: _Attempt | None,
+    ) -> str:
+        attempt: _Attempt | None = None
+        blocked = False
+        try:
+            output, error = _run(tool, kwargs)
+            blocked = _is_host_block(error, output)
+            attempt = _Attempt(
+                number=number,
+                output=output,
+                failed=output.startswith("Error:"),
+                retryable=isinstance(error, web.FetchError) and error.retryable,
+                tries=earlier.tries + 1 if earlier else 1,
+            )
+            return output
+        finally:
+            with self._memory.lock:
+                if attempt is not None:
+                    self._memory.seen[key] = attempt
+                    if host and blocked:
+                        self._memory.blocks.setdefault(host, []).append(number)
+                if self._memory.inflight.get(key) is slot:
+                    del self._memory.inflight[key]
+            slot.done.set()
 
     def _unknown(self, name: str) -> str:
         close = difflib.get_close_matches(name, self.names, n=1, cutoff=0.5)
@@ -320,30 +391,75 @@ def _run(tool: Tool, kwargs: dict[str, Any]) -> tuple[str, Exception | None]:
         return f"Error: {type(exc).__name__}: {exc}", exc
 
 
-def _call_key(name: str, kwargs: dict[str, Any]) -> str:
+def _block_host(url: Any) -> str | None:
+    if not isinstance(url, str):
+        return None
+    if reddit.handles(url):
+        return "reddit.com"
+    return web.host_of(url)
+
+
+def _is_host_block(error: Exception | None, output: str) -> bool:
+    if isinstance(error, web.FetchError) and error.kind == "blocked":
+        return True
+    return isinstance(error, web.WebError) and reddit.GIVE_UP in output
+
+
+def _require_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ToolInputError(f"{field_name} must be a string")
+    return value
+
+
+def _require_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ToolInputError(f"{field_name} must be an integer")
+    return value
+
+
+def _bound_kwargs(tool: Tool, kwargs: dict[str, Any]) -> dict[str, Any]:
+    try:
+        bound = inspect.signature(tool.run).bind(**kwargs)
+    except TypeError:
+        return kwargs
+    bound.apply_defaults()
+    return dict(bound.arguments)
+
+
+def _call_key(tool: Tool, kwargs: dict[str, Any]) -> str:
     """What makes two calls "the same", ignoring differences that change nothing.
 
-    Spacing never matters; nor does case, except in URLs, whose paths can be
-    case-sensitive. A URL's fragment and trailing slash are dropped too.
+    Defaults on ``tool.run`` are filled in, spacing and string case are
+    folded recursively, and URLs are canonicalized via :func:`web.normalize_url`.
     """
+    bound = _bound_kwargs(tool, kwargs)
     return json.dumps(
-        [name, {key: _normalized(value) for key, value in kwargs.items()}],
+        [tool.name, {key: _normalized(value) for key, value in bound.items()}],
         sort_keys=True,
         default=str,
     )
 
 
 def _normalized(value: Any) -> Any:
-    if not isinstance(value, str):
-        return value
-    text = " ".join(value.split())
-    if "://" in text:
-        return text.partition("#")[0].rstrip("/")
-    return text.casefold()
+    if isinstance(value, str):
+        text = " ".join(value.split())
+        if "://" in text:
+            return web.normalize_url(text)
+        return text.casefold()
+    if isinstance(value, list):
+        return [_normalized(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key if isinstance(key, str) else str(key): _normalized(val)
+            for key, val in value.items()
+        }
+    return value
 
 
 def _web_search(query: str, count: int = web.DEFAULT_RESULTS) -> str:
-    results = web.search(query, count=max(1, min(count, 10)))
+    needle = _require_str(query, "query")
+    limit = _require_int(count, "count")
+    results = web.search(needle, count=max(1, min(limit, 10)))
     return web.render(results)
 
 
@@ -377,7 +493,9 @@ def fetch_url_tool(pages: web.Pages) -> Tool:
     """``fetch_url``, reading through ``pages`` so long pages can be paged."""
 
     def run(url: str, offset: int = 0) -> str:
-        return web.window(pages.text(url), offset, web.page_chars(url))
+        target = _require_str(url, "url")
+        start = _require_int(offset, "offset")
+        return web.window(pages.text(target), start, web.page_chars(target))
 
     return Tool(
         name="fetch_url",
@@ -413,7 +531,9 @@ def find_in_page_tool(pages: web.Pages) -> Tool:
     """``find_in_page``, searching the same ``pages`` that ``fetch_url`` reads."""
 
     def run(url: str, query: str) -> str:
-        return web.find_passages(pages.text(url), query)
+        target = _require_str(url, "url")
+        needle = _require_str(query, "query")
+        return web.find_passages(pages.text(target), needle)
 
     return Tool(
         name="find_in_page",
@@ -522,7 +642,8 @@ def web_toolbox() -> ToolBox:
     """
     pages = web.Pages()
     return ToolBox(
-        (WEB_SEARCH, fetch_url_tool(pages), find_in_page_tool(pages), record_tool())
+        (WEB_SEARCH, fetch_url_tool(pages), find_in_page_tool(pages), record_tool()),
+        pages=pages,
     )
 
 

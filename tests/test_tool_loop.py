@@ -213,10 +213,14 @@ def test_calls_past_the_budget_are_answered_but_not_run(make_session: Any) -> No
 def test_a_model_that_ignores_the_final_round_is_stopped(make_session: Any) -> None:
     forever = _searches(1)
     session = make_session(rounds=forever, tools=_echo_box(), tool_budget=3)
-    notices = [d for d in session.stream("hi") if d.kind == "notice"]
+    deltas = list(session.stream("hi"))
+    notices = [d for d in deltas if d.kind == "notice"]
     assert len(calls_of(session)) == 4
     assert any("stopped" in notice.text for notice in notices)
-    assert session.messages[-1].role == "tool"
+    assert session.last_events["stopped"] == 1
+    assert session.messages[-1].role == "assistant"
+    assert "Stopped:" in session.messages[-1].content
+    assert any(d.kind == "text" and "Stopped:" in d.text for d in deltas)
 
 
 def test_a_failing_tool_is_reported_to_the_model_not_raised(make_session: Any) -> None:
@@ -333,3 +337,64 @@ def test_eight_parallel_searches_get_one_note_on_the_last(make_session: Any) -> 
     marked = [i for i, r in enumerate(results) if "without reading a page" in r]
     assert marked == [7]
     assert any("1 searching-without-reading note" in n for n in notices)
+
+
+def test_over_budget_unrun_calls_do_not_count_as_calls_or_failures(
+    make_session: Any,
+) -> None:
+    two_at_once = tool_call_chunks("web_search", '{"query": "a"}', call_id="c1")
+    second = tool_call_chunks("web_search", '{"query": "b"}', call_id="c2")
+    for chunk in second:
+        for fragment in chunk.choices[0].delta.tool_calls or []:
+            fragment.index = 1
+    session = make_session(
+        rounds=[two_at_once + second, [text_chunk("done")]],
+        tools=_echo_box(),
+        tool_budget=1,
+    )
+    list(session.stream("hi"))
+    assert session.last_events["calls"] == 1
+    assert session.last_events["failed"] == 0
+
+
+def test_early_stream_close_during_tools_answers_unrun_calls(
+    make_session: Any,
+) -> None:
+    from contextlib import closing
+
+    two_at_once = tool_call_chunks("web_search", '{"query": "a"}', call_id="c1")
+    second = tool_call_chunks("web_search", '{"query": "b"}', call_id="c2")
+    for chunk in second:
+        for fragment in chunk.choices[0].delta.tool_calls or []:
+            fragment.index = 1
+    box = _echo_box()
+    session = make_session(
+        rounds=[two_at_once + second, [text_chunk("done")]], tools=box
+    )
+    with closing(session.stream("hi")) as stream:
+        for delta in stream:
+            if delta.kind == "tool_result":
+                break
+    answers = {m.tool_call_id: m.content for m in session.messages if m.role == "tool"}
+    assert set(answers) == {"c1", "c2"}
+    assert "cancelled" in answers["c2"]
+    assert session.last_events["calls"] == 1
+
+
+def test_leaked_marker_text_is_withheld_live_when_recovered(
+    make_session: Any,
+) -> None:
+    received: list[dict[str, Any]] = []
+    chunks = [
+        text_chunk("Checking.\n<|tool"),
+        text_chunk(
+            '_call_begin|>functions.web_search:0<|tool_call_argument_begin|>{"query": "leaked"}<|tool_call_end|>'
+        ),
+    ]
+    session = make_session(
+        rounds=[chunks, [text_chunk("Done.")]],
+        tools=_echo_box(received),
+    )
+    texts = [d.text for d in session.stream("hi") if d.kind == "text"]
+    assert received == [{"query": "leaked"}]
+    assert "".join(texts) == "Checking.\nDone."

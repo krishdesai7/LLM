@@ -75,15 +75,20 @@ class _Entry:
     #: ``(finding, source)`` pairs, oldest first
     findings: list[tuple[str, str]] = field(default_factory=list)
 
-    def lines(self, *, compact: bool = False) -> list[str]:
+    def lines(self, *, compact: bool = False, all_latest: bool = False) -> list[str]:
         lines = [f"- {self.name} [{_LABELS[self.status]}]"]
         shown = self.findings
-        if compact and self.status in {"done", "dead_end"} and len(shown) > 1:
+        trim = all_latest or (compact and self.status in {"done", "dead_end"})
+        if trim and len(shown) > 1:
             lines.append(f"  - ({len(shown) - 1} earlier findings not shown)")
             shown = shown[-1:]
         for finding, source in shown:
-            where = f" ({source})" if source else ""
-            lines.append(f"  - {finding}{where}".rstrip())
+            if finding and source:
+                lines.append(f"  - {finding} ({source})")
+            elif finding:
+                lines.append(f"  - {finding}")
+            elif source:
+                lines.append(f"  - {source}")
         return lines
 
 
@@ -129,29 +134,11 @@ class Ledger:
 
         Raises ``ValueError`` saying what was wrong, and changes nothing then.
         """
-        names = args.get("items") or []
-        if isinstance(names, str):
-            names = [names]
-        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-            msg = "items must be a list of names"
-            raise ValueError(msg)
-        item = args.get("item")
-        if item is not None and not isinstance(item, str):
-            msg = "item must be a name"
-            raise ValueError(msg)
-        item = " ".join((item or "").split())
-        status = _status(args["status"]) if args.get("status") else None
-        finding = " ".join(str(args.get("finding") or "").split())
-        source = str(args.get("source") or "").strip()
-        names = [" ".join(name.split()) for name in names if name.strip()]
-        if not item and not names:
-            msg = "give an item to record (or items, to add several at once)"
-            raise ValueError(msg)
-        if not item and (status or finding or source):
-            msg = "status, finding and source need an item to go with"
-            raise ValueError(msg)
+        names, item, status, finding, source = _validate_args(args)
         added = [name for name in names if self._entry(name)]
-        parts = [f"added {len(added)} to do"] if names else []
+        parts: list[str] = []
+        if names:
+            parts.append(f"added {len(added)} to do" if added else "already in notes")
         if item:
             self._entry(item)
             entry = self._entries[_key(item)]
@@ -168,20 +155,19 @@ class Ledger:
         if not self._entries:
             return ""
         entries = list(self._entries.values())
-        body = [line for entry in entries for line in entry.lines()]
-        if sum(len(line) + 1 for line in body) > NOTES_CHARS:
-            body = [line for entry in entries for line in entry.lines(compact=True)]
         counts = [
             f"{n} {_LABELS[status]}"
             for status in STATUSES
             if (n := sum(entry.status == status for entry in entries))
         ]
         noun = "item" if len(entries) == 1 else "items"
-        summary = f"{len(entries)} {noun} ({', '.join(counts)})"
-        lines = [f"[Your research notes, from your record calls: {summary}.", *body]
+        header = f"[Your research notes, from your record calls: {len(entries)} {noun} ({', '.join(counts)})."
         still = [e.name for e in entries if e.status in {"todo", "in_progress"}]
-        if still:
-            lines.append(f"Still to do: {', '.join(still)}.")
+        footer = f"Still to do: {', '.join(still)}." if still else ""
+        body = _compact_body(entries, header=header, footer=footer)
+        lines = [header, *body]
+        if footer:
+            lines.append(footer)
         return "\n".join(lines) + "]"
 
     def _entry(self, name: str) -> bool:
@@ -200,6 +186,74 @@ def report(item: str | None, status: str, calls: int, body: str) -> str:
     return f"Sub-agent report{about} [status: {status}] ({calls} {noun}):\n\n{body}"
 
 
+def _validate_args(
+    args: Mapping[str, Any],
+) -> tuple[list[str], str, str | None, str, str]:
+    raw_names = args.get("items") or []
+    if isinstance(raw_names, str):
+        raw_names = [raw_names]
+    if not isinstance(raw_names, list) or not all(
+        isinstance(n, str) for n in raw_names
+    ):
+        msg = "items must be a list of names"
+        raise ValueError(msg)
+    raw_item = args.get("item")
+    if raw_item is not None and not isinstance(raw_item, str):
+        msg = "item must be a name"
+        raise ValueError(msg)
+    item = " ".join((raw_item or "").split())
+    raw_status = args.get("status")
+    status = _status(raw_status) if raw_status is not None else None
+    raw_finding = args.get("finding")
+    if raw_finding is not None and not isinstance(raw_finding, str):
+        msg = "finding must be text"
+        raise ValueError(msg)
+    raw_source = args.get("source")
+    if raw_source is not None and not isinstance(raw_source, str):
+        msg = "source must be text"
+        raise ValueError(msg)
+    finding = " ".join((raw_finding or "").split())
+    source = (raw_source or "").strip()
+    names = [" ".join(name.split()) for name in raw_names if name.strip()]
+    if not item and not names:
+        msg = "give an item to record (or items, to add several at once)"
+        raise ValueError(msg)
+    if not item and (status or finding or source):
+        msg = "status, finding and source need an item to go with"
+        raise ValueError(msg)
+    return names, item, status, finding, source
+
+
+def _compact_body(entries: list[_Entry], *, header: str, footer: str) -> list[str]:
+    body = [line for entry in entries for line in entry.lines()]
+    overhead = len(header) + len(footer) + 4
+    budget = max(200, NOTES_CHARS - overhead)
+    if sum(len(line) + 1 for line in body) <= budget:
+        return body
+    body = [line for entry in entries for line in entry.lines(compact=True)]
+    if sum(len(line) + 1 for line in body) <= budget:
+        return body
+    body = [
+        line for entry in entries for line in entry.lines(compact=True, all_latest=True)
+    ]
+    if sum(len(line) + 1 for line in body) <= budget:
+        return body
+    return _truncate_lines(body, budget)
+
+
+def _truncate_lines(body: list[str], budget: int) -> list[str]:
+    kept: list[str] = []
+    marker = "- ... (notes truncated to fit budget)"
+    used = len(marker) + 1
+    for line in body:
+        if used + len(line) + 1 > budget:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    kept.append(marker)
+    return kept
+
+
 def _from_report(item: str, result: str) -> dict[str, Any]:
     """What a sub-agent's report says about ``item``, as ``record`` arguments."""
     match = _REPORT.match(result)
@@ -207,13 +261,30 @@ def _from_report(item: str, result: str) -> dict[str, Any]:
         msg = "not a sub-agent report"
         raise ValueError(msg)
     body = result.split("\n\n", 1)[1] if "\n\n" in result else ""
-    summary = body.strip().split("\n\n", 1)[0]
+    summary = _report_summary(body)
     return {
         "item": item,
         "status": match.group(1),
         "finding": summary,
         "source": "sub-agent" if summary else "",
     }
+
+
+def _report_summary(body: str) -> str:
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", body.strip()) if p.strip()]
+    if not paragraphs:
+        return ""
+    for paragraph in paragraphs:
+        if not _is_heading(paragraph):
+            return paragraph
+    return paragraphs[0]
+
+
+def _is_heading(paragraph: str) -> bool:
+    if "\n" in paragraph:
+        return False
+    stripped = paragraph.strip("*_` ")
+    return paragraph.startswith("#") or (len(stripped) <= 60 and stripped.endswith(":"))
 
 
 def _key(name: str) -> str:
@@ -229,7 +300,10 @@ def normalize_status(value: Any) -> str:
 
 
 def _status(value: Any) -> str:
-    plain = str(value).strip().lower().replace(" ", "_").replace("-", "_")
+    if not isinstance(value, str):
+        msg = f"status must be one of {', '.join(STATUSES)}, not {value!r}"
+        raise ValueError(msg)
+    plain = value.strip().lower().replace(" ", "_").replace("-", "_")
     status = _ALIASES.get(plain, plain)
     if status not in STATUSES:
         msg = f"status must be one of {', '.join(STATUSES)}, not {value!r}"

@@ -223,16 +223,17 @@ def run_task(
         # ruff: ignore[blind-except] - one failed run mustn't end the eval
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
+    events: Counter[str] = session.last_events
     last = session.messages[-1] if session.messages else None
     answered = (
-        last is not None
+        not events.get("stopped")
+        and last is not None
         and last.role == "assistant"
         and not last.tool_calls
         and bool(last.content.strip())
     )
     answer = last.content if answered and last is not None else ""
     notes = Ledger.from_messages(session.messages)
-    events: Counter[str] = session.last_events
     finished = sum(
         notes.status_of(name) in {"done", "dead_end"} for name in notes.names()
     )

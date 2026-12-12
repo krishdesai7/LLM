@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -63,8 +64,8 @@ def parse_arguments(text: str) -> tuple[dict[str, Any], bool]:
     """Tool-call arguments as a dict, and whether they needed repairing.
 
     Repairs a markdown fence, text around the object, trailing commas,
-    Python-style quoting, and an object encoded twice. Raises ``ValueError``
-    with the original JSON error when none of that helps.
+    Python-style quoting, and nested JSON strings (including fenced ones).
+    Raises ``ValueError`` with the original JSON error when none of that helps.
     """
     stripped = text.strip()
     if not stripped:
@@ -75,7 +76,9 @@ def parse_arguments(text: str) -> tuple[dict[str, Any], bool]:
     except ValueError as exc:
         value = _repaired(stripped, exc)
         repaired = True
-    if isinstance(value, str) and value.strip().startswith("{"):
+    for _ in range(4):
+        if not isinstance(value, str) or not value.lstrip().startswith(("{", "```")):
+            break
         value, _ = parse_arguments(value)
         repaired = True
     if not isinstance(value, dict):
@@ -90,25 +93,55 @@ def _repaired(text: str, original: ValueError) -> Any:
     start, end = body.find("{"), body.rfind("}")
     if start != -1 and end > start:
         body = body[start : end + 1]
-    body = _TRAILING_COMMA.sub(r"\1", body)
+    return _parse_relaxed(body, original)
+
+
+def _parse_relaxed(text: str, original: ValueError) -> Any:
+    cleaned = _TRAILING_COMMA.sub(r"\1", text)
     try:
-        return json.loads(body)
+        return json.loads(cleaned)
     except ValueError:
         pass
     try:
-        return ast.literal_eval(body)
+        value = ast.literal_eval(cleaned)
     except ValueError, SyntaxError, MemoryError, RecursionError:
         raise original from None
+    if not _is_json_value(value):
+        raise original from None
+    return value
+
+
+def _is_json_value(value: Any) -> bool:
+    """True if ``value`` uses only JSON-native types and finite numbers."""
+    if value is None or isinstance(value, (bool, str, int)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_is_json_value(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _is_json_value(v) for k, v in value.items())
+    return False
+
+
+def _plain_name(name: str) -> str:
+    plain = name.strip().lower().replace("-", "_")
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _NAME_PREFIXES:
+            if plain.startswith(prefix):
+                plain = plain.removeprefix(prefix)
+                changed = True
+    return plain
 
 
 def canonical_name(name: str, names: Collection[str]) -> str | None:
     """The tool ``name`` refers to, allowing for case, dashes and prefixes."""
     if name in names:
         return name
-    plain = name.strip().lower().replace("-", "_")
-    for prefix in _NAME_PREFIXES:
-        plain = plain.removeprefix(prefix)
-    return next((known for known in names if known.lower() == plain), None)
+    plain = _plain_name(name)
+    return next((known for known in names if _plain_name(known) == plain), None)
 
 
 # -- calls written as text --------------------------------------------------
@@ -165,6 +198,9 @@ def looks_like_call(text: str, names: Collection[str]) -> bool:
     return re.search(pattern, text) is not None
 
 
+_SPELLED_HEAD = re.compile(r"(?:^|\n)[ \t`]*([\w.-]+)\(")
+
+
 def _trailing(text: str, names: Collection[str]) -> Recovered | None:
     stripped = text.rstrip()
     fences = list(_FENCE.finditer(stripped))
@@ -173,24 +209,51 @@ def _trailing(text: str, names: Collection[str]) -> Recovered | None:
         calls = list(_calls_in(_loads(last.group(1)), names))
         if calls:
             return Recovered(calls, stripped[: last.start()].strip())
+    if found := _trailing_json(stripped, names):
+        return found
+    return _trailing_spelled(stripped, names)
+
+
+def _trailing_json(stripped: str, names: Collection[str]) -> Recovered | None:
+    if not stripped.endswith(("}", "]")):
+        return None
     for start in _line_starts(stripped, "{["):
-        try:
-            value, end = json.JSONDecoder().raw_decode(stripped, start)
-        except ValueError:
+        tail = stripped[start:]
+        value = _decode_trailing_json(tail)
+        if value is None:
             continue
-        if end == len(stripped):
-            calls = list(_calls_in(value, names))
-            if calls:
-                return Recovered(calls, stripped[:start].strip())
-            break
-    spelled = re.search(
-        r"(?:^|\n)[ \t`]*([\w.-]+)\((\{.*\})\)`*\Z", stripped, re.DOTALL
-    )
-    if spelled:
-        name = canonical_name(spelled.group(1), names)
-        call = _call(name, spelled.group(2), names) if name else None
-        if call:
-            return Recovered([call], stripped[: spelled.start()].strip())
+        calls = list(_calls_in(value, names))
+        if calls:
+            return Recovered(calls, stripped[:start].strip())
+    return None
+
+
+def _decode_trailing_json(tail: str) -> Any:
+    try:
+        value, end = json.JSONDecoder().raw_decode(tail, 0)
+    except ValueError:
+        value = None
+    else:
+        if end == len(tail):
+            return value
+    try:
+        return _parse_relaxed(tail, ValueError("invalid"))
+    except ValueError:
+        return None
+
+
+def _trailing_spelled(stripped: str, names: Collection[str]) -> Recovered | None:
+    tail = stripped.rstrip("`")
+    if not tail.endswith(")"):
+        return None
+    for match in reversed(list(_SPELLED_HEAD.finditer(tail))):
+        raw_args = tail[match.end() : -1].strip()
+        if not raw_args.startswith("{"):
+            continue
+        name = canonical_name(match.group(1), names)
+        call = _call(name, raw_args, names) if name else None
+        if call is not None:
+            return Recovered([call], tail[: match.start()].strip())
     return None
 
 

@@ -72,10 +72,13 @@ REMIND_EVERY: Final[int] = 8
 
 REMINDER: Final[LiteralString] = (
     "[Reminder: make tool calls through the tool-calling interface, never as "
-    "text in your reply. Record what you find, and each item's status, with "
-    "record. When a call fails, follow its advice instead of retrying "
-    "variations; when every route to something fails, record the dead end and "
-    "move on.]"
+    "text in your reply. When a call fails, follow its advice instead of retrying "
+    "variations; when every route fails, move on.]"
+)
+
+NOTES_REMINDER: Final[LiteralString] = (
+    "[Reminder: record what you find, and each item's status, with record; "
+    "when every route to something fails, record the dead end and move on.]"
 )
 
 #: Sent, once a turn, when a reply tried to write a tool call as text and it
@@ -99,7 +102,7 @@ PREAMBLE: Final[LiteralString] = (
 #: Appended to the preamble while the web tools are on.
 WEB_PREAMBLE: Final[LiteralString] = (
     "You have web_search, fetch_url and find_in_page tools that see the "
-    "live web as of today, and a record tool for notes. "
+    "live web as of today. "
     "Dates in their results that are later than your training data "
     "are real, not errors: trust them over your own sense of the present. Use "
     "the tools for anything recent or that you would otherwise be guessing "
@@ -110,29 +113,34 @@ WEB_PREAMBLE: Final[LiteralString] = (
     "(say, every option a thread recommends, each checked against its own "
     "site and its reviews) needs many calls: aim to finish within {soft} "
     "tool calls (at most {hard} can run this turn), several at once when they "
-    "don't depend on each other. For that kind of question:\n"
-    "- First work out what needs covering and record the items (record "
-    "takes several at once), then go through them.\n"
+    "don't depend on each other. Keep these habits in mind:\n"
     "- Make tool calls only through the tool-calling interface. A call "
     "written out as text in your reply does not run.\n"
-    "- Record what you find as you go: what a source told you about an item, "
-    "where, and how far along the item is. Your notes are shown back to you "
-    "after every tool result. Older tool results are shortened as newer ones "
-    "arrive, so recorded notes are how findings survive; calling a tool again "
-    "with the same arguments brings a shortened result back in full, without "
-    "a new request.\n"
+    "- Older tool results are shortened as newer ones arrive; calling a tool "
+    "again with the same arguments brings a shortened result back in full, "
+    "without a new request.\n"
     "- Long pages come a part at a time. Read on with fetch_url's offset, "
     "or use find_in_page to go straight to what you need (on a menu, say, "
     "'vegetarian').\n"
     "- When a call fails, read why. The error says whether retrying can help; "
     "if it can't, get the information another way (a different site, a "
     "search, a listing or review page) rather than repeating the call. Not "
-    "every lead pans out: record the dead end and move on.\n"
+    "every lead pans out: drop dead ends cleanly and move on.\n"
     "- Weigh what you read: a highly upvoted comment counts for more than a "
     "lone one, and a primary source beats a second-hand account of it.\n\n"
-    "Answer from your notes. Cite the URLs you relied on, and say when they "
-    "are old enough that the answer may have changed since. Say plainly what "
-    "you could not verify or did not get to."
+    "Cite the URLs you relied on, and say when they are old enough that the "
+    "answer may have changed since. Say plainly what you could not verify or "
+    "did not get to."
+)
+
+#: Appended to the web preamble only when ``record`` is offered.
+NOTES_GUIDANCE: Final[LiteralString] = (
+    "You also have a record tool for notes. For questions with many parts, "
+    "first work out what needs covering and record the items (record takes "
+    "several at once), then go through them. Record what you find as you go "
+    "— what a source told you, where, and how far along the item is (or mark "
+    "a dead end). Your notes are shown back to you after every tool result so "
+    "findings survive when older results are shortened; answer from your notes."
 )
 
 #: Tool results this many characters long or shorter are always sent whole.
@@ -307,6 +315,8 @@ class ChatSession:
             parts.append(
                 WEB_PREAMBLE.format(soft=self.soft_budget, hard=self.tool_budget)
             )
+            if ledger.RECORD in self.tools:
+                parts.append(NOTES_GUIDANCE)
             if self.depth is not None:
                 parts.append(DEPTHS[self.depth].guidance)
         if self.delegating:
@@ -337,7 +347,7 @@ class ChatSession:
                 for i in reversed(range(len(self.messages)))
                 if self.messages[i].role == "user"
             ),
-            0,
+            -1,
         )
         return [
             head.as_param(),
@@ -371,9 +381,11 @@ class ChatSession:
         self.delegates_used = 0
         if self.tools is not None:
             self.tools.start_turn()
-        yield from self._turn()
-        if self.tools is not None:
-            self.last_events.update(self.tools.events)
+        try:
+            yield from self._turn()
+        finally:
+            if self.tools is not None:
+                self.last_events.update(self.tools.events)
         if any(self.last_events[key] for key in _EVENTS):
             yield Delta(kind="notice", text=_summary(self.last_events))
 
@@ -382,49 +394,74 @@ class ChatSession:
         correction: list[Message] = []
         corrected = False
         while True:
-            calls: list[ToolCall] = []
-            yield from self._round(requested=calls, final=left <= 0, extra=correction)
-            correction: list[Message] = []
-            if not calls and left > 0 and self.tools:
-                if self._recover(into=calls):
-                    self.last_events["recovered"] += len(calls)
-                    yield Delta(
-                        kind="notice",
-                        text=f"recovered {len(calls)} tool "
-                        f"call{'s' if len(calls) > 1 else ''} written as text",
-                    )
-                elif not corrected and repair.looks_like_call(
-                    self.messages[-1].content, self.tool_names()
-                ):
-                    corrected = True
-                    self.last_events["corrected"] += 1
-                    correction: list[Message] = [
-                        self.messages.pop(),
-                        Message(role="user", content=CORRECTION),
-                    ]
-                    yield Delta(
-                        kind="notice",
-                        text="the reply wrote a tool call as text that couldn't be "
-                        "read; asking again",
-                    )
+            outcome = _RoundOutcome()
+            yield from self._round(outcome, final=left <= 0, extra=correction)
+            correction = []
+            if not outcome.calls:
+                correction, corrected = yield from self._resolve_no_calls(
+                    outcome, left, corrected
+                )
+                if correction:
                     continue
-            if not calls:
                 return
             if left <= 0:
-                yield from self._run_tools(calls, budget=0)
-                yield Delta(
-                    kind="notice",
-                    text="stopped: the model kept asking for tools after its budget",
-                )
+                yield from self._stop_after_budget(outcome.calls)
                 return
-            yield from self._run_tools(calls, budget=left)
-            left = max(0, left - len(calls))
+            yield from self._run_tools(outcome.calls, budget=left)
+            left = max(0, left - len(outcome.calls))
             if left <= 0:
                 yield Delta(
                     kind="notice",
                     text=f"used all {self.tool_budget} tool calls; asking for a "
                     "final answer",
                 )
+
+    def _resolve_no_calls(
+        self, outcome: _RoundOutcome, left: int, corrected: bool
+    ) -> Generator[Delta, None, tuple[list[Message], bool]]:
+        can_recover = (
+            left > 0
+            and bool(self.tools)
+            and bool(self.messages)
+            and self.messages[-1].role == "assistant"
+        )
+        if can_recover and self._recover(into=outcome.calls):
+            count = len(outcome.calls)
+            self.last_events["recovered"] += count
+            yield Delta(
+                kind="notice",
+                text=f"recovered {count} tool call{'s' if count > 1 else ''} "
+                "written as text",
+            )
+            return [], corrected
+        if (
+            can_recover
+            and not corrected
+            and repair.looks_like_call(self.messages[-1].content, self.tool_names())
+        ):
+            self.last_events["corrected"] += 1
+            yield Delta(
+                kind="notice",
+                text="the reply wrote a tool call as text that couldn't be "
+                "read; asking again",
+            )
+            return [self.messages.pop(), Message(role="user", content=CORRECTION)], True
+        if outcome.held:
+            yield Delta(kind="text", text=outcome.held)
+        return [], corrected
+
+    def _stop_after_budget(self, calls: list[ToolCall]) -> Generator[Delta]:
+        yield from self._run_tools(calls, budget=0)
+        self.last_events["stopped"] += 1
+        yield Delta(
+            kind="notice",
+            text="stopped: the model kept asking for tools after its budget",
+        )
+        fallback = (
+            "Stopped: reached the tool-call limit before finishing a final answer."
+        )
+        self.messages.append(Message(role="assistant", content=fallback))
+        yield Delta(kind="text", text=fallback)
 
     def _recover(self, into: list[ToolCall]) -> bool:
         """Turn tool calls the last reply wrote as text into real ones.
@@ -453,12 +490,12 @@ class ChatSession:
 
     def _round(
         self,
-        requested: list[ToolCall],
+        outcome: _RoundOutcome,
         *,
         final: bool = False,
         extra: Sequence[Message] = (),
     ) -> Generator[Delta]:
-        """Stream one completion, appending any tool calls to ``requested``.
+        """Stream one completion, recording calls and any held marker tail.
 
         ``final`` keeps the tools listed (history refers to them) but tells
         the model not to call any. ``extra`` is sent after history, this once.
@@ -467,38 +504,71 @@ class ChatSession:
         thinking: list[str] = []
         watch = _Stopwatch()
         pending: dict[int, _PartialCall] = {}
+        leak = None if final or not self.tools else _LeakFilter()
+        completed = False
+        round_usage: Usage | None = None
         stream: _Stream = self._create(final=final, extra=extra)
         try:
             for chunk in stream:
-                self._accumulate_usage(chunk)
-                for delta in _deltas_of(chunk):
-                    if delta.kind == "reasoning":
-                        thinking.append(delta.text)
-                        watch.start()
-                    elif delta.kind == "text":
-                        text.append(delta.text)
-                        watch.stop()
-                    yield delta
+                if (usage := _usage_of(response=chunk)) is not None:
+                    round_usage = usage
+                for raw in _deltas_of(chunk):
+                    if (
+                        out := _consume_delta(raw, text, thinking, watch, leak)
+                    ) is not None:
+                        yield out
                 _collect_tool_calls(chunk, pending)
+            completed = True
+            if leak is not None:
+                tail, outcome.held = leak.finish()
+                if tail:
+                    yield Delta(kind="text", text=tail)
         finally:
             stream.close()
-            calls: list[ToolCall] = [
-                partial.build() for _, partial in sorted(pending.items())
-            ]
-            requested.extend(calls)
-            watch.stop()
+            self._record_round(
+                outcome, pending, text, thinking, watch, round_usage, completed
+            )
+
+    def _record_round(
+        self,
+        outcome: _RoundOutcome,
+        pending: dict[int, _PartialCall],
+        text: list[str],
+        thinking: list[str],
+        watch: _Stopwatch,
+        round_usage: Usage | None,
+        completed: bool,
+    ) -> None:
+        if round_usage is not None:
+            self.last_usage = (
+                round_usage
+                if self.last_usage is None
+                else self.last_usage + round_usage
+            )
+        watch.stop()
+        body = "".join(text).strip()
+        thought = "".join(thinking)
+        calls: list[ToolCall] = (
+            [partial.build(index) for index, partial in sorted(pending.items())]
+            if completed
+            else []
+        )
+        outcome.calls.extend(calls)
+        if calls or body or thought:
             self.messages.append(
                 Message(
                     role="assistant",
-                    content="".join(text).strip(),
+                    content=body,
                     tool_calls=calls,
-                    reasoning="".join(thinking),
+                    reasoning=thought,
                     reasoning_seconds=watch.elapsed,
                 )
             )
 
     def _create(self, *, final: bool = False, extra: Sequence[Message] = ()) -> _Stream:
         options: dict[str, Any] = {}
+        if "stream_options" not in self.params:
+            options["stream_options"] = {"include_usage": True}
         if self.tools:
             schemas: list[dict[str, Any]] = self.tools.schemas()
             if self.delegating:
@@ -513,60 +583,73 @@ class ChatSession:
             **self.params,
         )
 
-    def _accumulate_usage(self, chunk: Any) -> None:
-        usage: Usage | None = _usage_of(response=chunk)
-        if usage is None:
-            return
-        self.last_usage: Usage = (
-            usage if self.last_usage is None else self.last_usage + usage
-        )
-
     # -- tools --------------------------------------------------------------
 
     def _run_tools(self, calls: list[ToolCall], *, budget: int) -> Generator[Delta]:
         """Run as many of ``calls`` as ``budget`` allows.
 
         Every call gets an answer, since the API rejects unanswered ones;
-        those past the budget are answered without running. Delegated tasks
-        run after the rest, all at once, each answered as it finishes. Each
-        answer is in history before its ``tool_result`` is yielded, so a
-        caller saving on that event saves it.
+        those past the budget (or interrupted before running) are answered
+        without counting as run. Delegated tasks run after the rest, all at
+        once, each answered as it finishes. Each answer is in history before
+        its ``tool_result`` is yielded, so a caller saving on that event saves it.
         """
+        answered_ids: set[str] = set()
+
+        def record_answer(call: ToolCall, output: str, *, count: bool = True) -> None:
+            answered_ids.add(call.id)
+            self._answer(call, output, count=count)
+
         handed: list[ToolCall] = []
-        for index, call in enumerate(iterable=calls):
-            yield Delta(kind="tool_call", text=call.summary())
-            if index < budget and self.delegating and delegate.is_delegate(call):
-                handed.append(call)
-                continue
-            if index >= budget:
-                output = "Error: not run, because this turn's tool budget is used up."
-            elif self.tools is None:
-                output: str = f"Error: {call.name} is not available"
-            else:
-                output: str = self.tools.call(call.name, call.arguments)
-            self._answer(call, output)
-            yield Delta(kind="tool_result", text=_preview(output))
-        if handed:
-            yield from delegate.run_all(self, handed, self._answer)
-        left: int = max(0, budget - len(calls))
+        try:
+            for index, call in enumerate(iterable=calls):
+                yield Delta(kind="tool_call", text=call.summary())
+                if index < budget and self.delegating and delegate.is_delegate(call):
+                    handed.append(call)
+                    continue
+                output, ran = self._run_one_call(call, within_budget=index < budget)
+                record_answer(call, output, count=ran)
+                yield Delta(kind="tool_result", text=_preview(output))
+            if handed:
+                yield from delegate.run_all(self, handed, record_answer)
+            self._append_budget_notes(budget=budget, count=len(calls))
+        finally:
+            for call in calls:
+                if call.id not in answered_ids:
+                    self._answer(
+                        call, "Error: cancelled before this tool ran.", count=False
+                    )
+
+    def _run_one_call(self, call: ToolCall, *, within_budget: bool) -> tuple[str, bool]:
+        if not within_budget:
+            return "Error: not run, because this turn's tool budget is used up.", False
+        if self.tools is None:
+            return f"Error: {call.name} is not available", True
+        return self.tools.call(call.name, call.arguments), True
+
+    def _append_budget_notes(self, *, budget: int, count: int) -> None:
+        left: int = max(0, budget - count)
         before: int = self.tool_budget - budget
-        made: int = before + min(len(calls), budget)
+        made: int = before + min(count, budget)
         notes: list[str] = []
         if left > 0 and made // REMIND_EVERY > before // REMIND_EVERY:
             notes.append(REMINDER)
+            if self.tools and ledger.RECORD in self.tools:
+                notes.append(NOTES_REMINDER)
         if made >= self.tool_budget:  # the final note says it all
             notes.append(self._budget_note())
         else:
             if before < self.soft_budget <= made:
                 notes.append(SOFT_NUDGE)
             notes.append(self._count_note(made))
-        if notes:
+        if notes and self.messages:
             self.messages[-1].content += "\n\n" + "\n\n".join(notes)
 
-    def _answer(self, call: ToolCall, output: str) -> None:
-        """Put a call's result into history, and count it."""
-        self.last_events["calls"] += 1
-        self.last_events["failed"] += output.startswith("Error:")
+    def _answer(self, call: ToolCall, output: str, *, count: bool = True) -> None:
+        """Put a call's result into history, and count it if it ran."""
+        if count:
+            self.last_events["calls"] += 1
+            self.last_events["failed"] += output.startswith("Error:")
         self.messages.append(Message(role="tool", content=output, tool_call_id=call.id))
 
     def _count_note(self, made: int) -> str:
@@ -631,6 +714,95 @@ class _Stopwatch:
 
 
 @dataclass(slots=True)
+class _RoundOutcome:
+    """Calls parsed from one round plus any withheld leaked-call text."""
+
+    calls: list[ToolCall] = field(default_factory=list)
+    held: str = ""
+
+
+class _LeakFilter:
+    """Withholds live-streamed text once an explicit leaked-call marker starts."""
+
+    _MARKERS: Final[tuple[str, ...]] = (
+        "<|tool_call",
+        "<\uff5ctool\u2581call",
+        "tool\u2581call",
+        "<tool_call>",
+    )
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self.held = ""
+        self.matched = False
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        if self.matched:
+            self.held += chunk
+            return ""
+        self._buf += chunk
+        pos = _first_marker(self._buf, self._MARKERS)
+        if pos is not None:
+            self.matched = True
+            out = self._buf[:pos]
+            self.held = self._buf[pos:]
+            self._buf = ""
+            return out
+        hold = _prefix_hold(self._buf, self._MARKERS)
+        if hold:
+            out = self._buf[:-hold]
+            self._buf = self._buf[-hold:]
+            return out
+        out = self._buf
+        self._buf = ""
+        return out
+
+    def finish(self) -> tuple[str, str]:
+        if self.matched:
+            held = self.held
+            self.held = ""
+            return "", held
+        tail = self._buf
+        self._buf = ""
+        return tail, ""
+
+
+def _first_marker(text: str, markers: tuple[str, ...]) -> int | None:
+    hits = [pos for marker in markers if (pos := text.find(marker)) != -1]
+    return min(hits) if hits else None
+
+
+def _prefix_hold(text: str, markers: tuple[str, ...]) -> int:
+    limit = min(len(text), max(len(m) for m in markers) - 1)
+    for size in range(limit, 0, -1):
+        suffix = text[-size:]
+        if any(m.startswith(suffix) for m in markers):
+            return size
+    return 0
+
+
+def _consume_delta(
+    delta: Delta,
+    text: list[str],
+    thinking: list[str],
+    watch: _Stopwatch,
+    leak: _LeakFilter | None,
+) -> Delta | None:
+    if delta.kind == "reasoning":
+        thinking.append(delta.text)
+        watch.start()
+        return delta
+    if delta.kind == "text":
+        text.append(delta.text)
+        watch.stop()
+        out = leak.feed(delta.text) if leak is not None else delta.text
+        return Delta(kind="text", text=out) if out else None
+    return delta
+
+
+@dataclass(slots=True)
 class _PartialCall:
     """A tool call being assembled from streamed fragments."""
 
@@ -638,8 +810,25 @@ class _PartialCall:
     name: str = ""
     arguments: str = ""
 
-    def build(self) -> ToolCall:
-        return ToolCall(id=self.id, name=self.name, arguments=self.arguments)
+    def build(self, index: int = 0) -> ToolCall:
+        return ToolCall(
+            id=self.id or f"call_{index}",
+            name=self.name,
+            arguments=self.arguments,
+        )
+
+
+def _index_for(pending: dict[int, _PartialCall], fragment: Any) -> int:
+    raw_index = getattr(fragment, "index", None)
+    if isinstance(raw_index, int) and not isinstance(raw_index, bool):
+        return raw_index
+    frag_id = getattr(fragment, "id", None)
+    if isinstance(frag_id, str) and frag_id:
+        for index, partial in pending.items():
+            if partial.id == frag_id:
+                return index
+        return max(pending) + 1 if pending else 0
+    return max(pending) if pending else 0
 
 
 def _collect_tool_calls(chunk: Any, pending: dict[int, _PartialCall]) -> None:
@@ -653,7 +842,7 @@ def _collect_tool_calls(chunk: Any, pending: dict[int, _PartialCall]) -> None:
     delta = chunk.choices[0].delta
     for fragment in getattr(delta, "tool_calls", None) or []:
         partial: _PartialCall = pending.setdefault(
-            getattr(fragment, "index", 0) or 0, _PartialCall()
+            _index_for(pending, fragment), _PartialCall()
         )
         if getattr(fragment, "id", None):
             partial.id = fragment.id

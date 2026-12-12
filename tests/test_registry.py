@@ -176,3 +176,63 @@ def test_ready_providers_reflects_the_environment(
     names = {p.name for p in bare.ready_providers()}
     assert "xai" in names
     assert "openai" not in names
+
+
+def test_missing_api_key_error_does_not_mention_dotenv(
+    bare: Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
+    with pytest.raises(MissingAPIKeyError) as exc_info:
+        bare.provider("moonshot").require_api_key()
+    assert ".env" not in str(exc_info.value)
+
+
+def test_explicit_missing_llm_config_env_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LLM_CONFIG", str(tmp_path / "does-not-exist.toml"))
+    with pytest.raises(LLMError, match="config file not found"):
+        Registry.load()
+
+
+def test_alias_cycle_raises_explicit_error(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('[aliases]\na = "b"\nb = "a"\n', encoding="utf-8")
+    with pytest.raises(UnknownModelError, match="alias cycle.*a -> b -> a"):
+        Registry.load(path).resolve("a")
+
+
+@pytest.mark.parametrize(
+    "toml_text",
+    [
+        "default_model = 123\n",
+        'aliases = "not-a-table"\n',
+        'providers = "not-a-table"\n',
+        "[aliases]\na = 123\n",
+        '[providers."bad/name"]\nenv_var = "K"\nbase_url = "https://x.test"\n',
+        '[providers.custom]\nenv_var = "K"\nbase_url = "https://x.test"\nheaders = "bad"\n',
+        '[providers.custom]\nenv_var = "K"\nbase_url = "https://x.test"\n[providers.custom.reasoning_replay]\nm = "bogus"\n',
+    ],
+)
+def test_invalid_config_shapes_raise_llm_error(tmp_path: Path, toml_text: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(toml_text, encoding="utf-8")
+    with pytest.raises(LLMError):
+        Registry.load(path)
+
+
+def test_provider_reasoning_replay_table_in_config(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[providers.custom]\n"
+        'env_var = "CUSTOM_KEY"\n'
+        'base_url = "https://custom.test/v1"\n'
+        "[providers.custom.reasoning_replay]\n"
+        '"think-pro" = "all"\n'
+        '"think" = "turn"\n',
+        encoding="utf-8",
+    )
+    registry = Registry.load(path)
+    assert registry.resolve("custom/think-pro-1").reasoning_replay == "all"
+    assert registry.resolve("custom/think-lite").reasoning_replay == "turn"
+    assert registry.resolve("custom/plain").reasoning_replay == "none"

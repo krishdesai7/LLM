@@ -133,22 +133,22 @@ def run_all(
     """
     from .chat import Delta  # imports this module, so it cannot sit at the top
 
-    jobs: list[tuple[ToolCall, str, str | None]] = []
+    jobs: list[tuple[ToolCall, str, str | None, str]] = []
     for call in calls:
-        problem, task, item = _parse(call)
+        problem, task, item, label = _parse(call)
         if problem:
             answer(call, problem)
-            yield Delta(kind="tool_result", text=_head(problem))
+            yield Delta(kind="tool_result", text=f"[{label}] {_head(problem)}")
         elif parent.delegates_used >= parent.max_delegates:
             refused = (
                 f"Error: not run. This turn has used all {parent.max_delegates} "
                 "of its sub-agents; do the rest yourself."
             )
             answer(call, refused)
-            yield Delta(kind="tool_result", text=refused)
+            yield Delta(kind="tool_result", text=f"[{label}] {_head(refused)}")
         else:
             parent.delegates_used += 1
-            jobs.append((call, task, item))
+            jobs.append((call, task, item, label))
     if not jobs:
         return
     updates: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -165,18 +165,18 @@ def run_all(
             if kind == "delta":
                 yield payload
                 continue
-            call, output, child = payload
+            call, label, output, child = payload
             _merge(parent, child)
             answer(call, output)
             remaining -= 1
-            yield Delta(kind="tool_result", text=f"[{_label(call)}] {_head(output)}")
+            yield Delta(kind="tool_result", text=f"[{label}] {_head(output)}")
     finally:
         stop.set()
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def _parse(call: ToolCall) -> tuple[str, str, str | None]:
-    """``(error, task, item)``: an error message, or the task to run."""
+def _parse(call: ToolCall) -> tuple[str, str, str | None, str]:
+    """``(error, task, item, label)``: an error message, or the task to run."""
     try:
         args, _ = repair.parse_arguments(call.arguments)
     except ValueError as exc:
@@ -184,33 +184,33 @@ def _parse(call: ToolCall) -> tuple[str, str, str | None]:
             f"Error: arguments were not valid JSON ({exc}).\n{DELEGATE.usage()}",
             "",
             None,
+            "delegate",
         )
-    task = args.get("task")
-    if not isinstance(task, str) or not task.strip():
+    raw_item = args.get("item")
+    item = raw_item.strip() if isinstance(raw_item, str) and raw_item.strip() else None
+    raw_task = args.get("task")
+    task = raw_task.strip() if isinstance(raw_task, str) else ""
+    label = _clip_label(item or task or "delegate")
+    if not task:
         return (
             f"Error: delegate needs a task to hand over.\n{DELEGATE.usage()}",
             "",
-            None,
+            item,
+            label,
         )
-    item = args.get("item")
-    return (
-        "",
-        task.strip(),
-        item.strip() if isinstance(item, str) and item.strip() else None,
-    )
+    return "", task, item, label
 
 
 def _work(
     parent: ChatSession,
-    job: tuple[ToolCall, str, str | None],
+    job: tuple[ToolCall, str, str | None, str],
     updates: queue.Queue[tuple[str, Any]],
     stop: threading.Event,
 ) -> None:
     """Run one sub-agent to the end, posting its progress to ``updates``."""
     from .chat import Delta
 
-    call, task, item = job
-    label = _label(call)
+    call, task, item, label = job
     child = spawn(parent)
     try:
         with closing(child.stream(task)) as stream:
@@ -225,18 +225,23 @@ def _work(
     # ruff: ignore[blind-except] - a sub-agent must always report back
     except Exception as exc:
         output = f"Error: the sub-agent failed: {type(exc).__name__}: {exc}"
-        updates.put(("done", (call, output, child)))
+        updates.put(("done", (call, label, output, child)))
         return
-    updates.put(("done", (call, _report(child, item), child)))
+    updates.put(("done", (call, label, _report(child, item), child)))
 
 
 def spawn(parent: ChatSession) -> ChatSession:
     """A fresh session for one sub-agent: same model and tools, empty history."""
+    tools = (
+        parent.tools.child(exclude=(ledger.RECORD,))
+        if parent.tools is not None
+        else None
+    )
     return replace(
         parent,
         system=SUBAGENT_PROMPT,
         messages=[],
-        tools=parent.tools.child() if parent.tools is not None else None,
+        tools=tools,
         depth=None,
         soft_budget=DELEGATE_SOFT_BUDGET,
         tool_budget=parent.delegate_budget,
@@ -281,9 +286,7 @@ def _merge(parent: ChatSession, child: ChatSession) -> None:
     parent.last_events["delegated"] += 1
 
 
-def _label(call: ToolCall) -> str:
-    _, task, item = _parse(call)
-    name = item or task
+def _clip_label(name: str) -> str:
     return name if len(name) <= 40 else f"{name[:39]}…"
 
 

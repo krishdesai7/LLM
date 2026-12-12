@@ -174,3 +174,44 @@ def test_a_garbled_attempt_still_looks_like_a_call() -> None:
     assert looks_like_call(
         '```json\n{"name": "fetch_url", "arguments": {"url": ', NAMES
     )
+
+
+def test_double_encoded_fenced_arguments_are_repaired() -> None:
+    text = json.dumps('```json\n{"url": "https://a.com"}\n```')
+    assert parse_arguments(text) == ({"url": "https://a.com"}, True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{'items': {1, 2}}",
+        "{1: 'a'}",
+        "{'raw': b'bytes'}",
+        "{'bad': float('nan')}",
+    ],
+)
+def test_non_json_python_literals_are_rejected(text: str) -> None:
+    with pytest.raises(ValueError, match="Expecting"):
+        parse_arguments(text)
+
+
+def test_canonical_name_normalizes_hyphens_symmetrically() -> None:
+    assert canonical_name("web_search", ("web-search",)) == "web-search"
+    assert canonical_name("functions.tools.web-search", NAMES) == "web_search"
+
+
+def test_repaired_bare_trailing_json_is_recovered() -> None:
+    text = "Checking.\n{'name': 'web_search', 'arguments': {'query': 'x',}}"
+    calls, rest = _recovered(text)
+    assert calls == [("web_search", {"query": "x"})]
+    assert rest == "Checking."
+
+
+def test_trailing_spelled_call_does_not_swallow_earlier_example() -> None:
+    text = (
+        'Example: web_search({"query": "old"})\n'
+        'Actual:\nfetch_url({"url": "https://a.com"})'
+    )
+    calls, rest = _recovered(text)
+    assert calls == [("fetch_url", {"url": "https://a.com"})]
+    assert rest == 'Example: web_search({"query": "old"})\nActual:'

@@ -254,7 +254,29 @@ def test_a_research_sub_agent_has_its_own_limits_and_no_depth_line(
     depth.apply(parent, "research")
     child = delegate.spawn(parent)
     assert (child.depth, child.soft_budget, child.tool_budget) == (None, 12, 20)
+    assert child.tools is not None
+    assert "record" not in child.tools
     prompt = child.system_prompt()
     assert depth.DEPTHS["research"].guidance not in prompt
+    assert "record tool" not in prompt
     assert "12" in prompt
     assert "20" in prompt
+
+
+def test_refused_and_bad_delegate_deltas_carry_label_prefix() -> None:
+    router = FakeRouter(
+        parent=[
+            [
+                *tool_call_chunks("delegate", '{"task": ""}', call_id="bad"),
+                *_call("delegate", {"task": "first", "item": "Alpha"}, "d0"),
+                *_call("delegate", {"task": "second", "item": "Beta"}, "d1"),
+            ],
+            [text_chunk("done")],
+        ],
+        children=[_report("Found alpha.")],
+    )
+    session = _session(router, max_delegates=1)
+    result_deltas = [d.text for d in session.stream("go") if d.kind == "tool_result"]
+    assert any(t.startswith("[delegate] Error:") for t in result_deltas)
+    assert any(t.startswith("[Beta] Error: not run.") for t in result_deltas)
+    assert any(t.startswith("[Alpha] Sub-agent report") for t in result_deltas)

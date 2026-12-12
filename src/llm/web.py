@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any, Literal, Protocol, override
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 
@@ -43,6 +43,7 @@ __all__ = [
     "host_of",
     "live_read",
     "live_search",
+    "normalize_url",
     "page_chars",
     "read",
     "recorder",
@@ -177,6 +178,39 @@ def host_of(url: str) -> str | None:
     """The host of ``url`` without ``www.``, so both spellings count as one site."""
     host = (urlparse(url.strip()).hostname or "").lower()
     return host.removeprefix("www.") or None
+
+
+def normalize_url(url: str) -> str:
+    """Canonical key for cache and duplicate-call matching.
+
+    Lowercases scheme and host, drops default ports (:80/:443), strips trailing
+    path slashes and the ``#fragment``, and keeps case-sensitive paths/queries.
+    """
+    cleaned = url.strip()
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return cleaned.partition("#")[0].rstrip("/")
+    if not parts.scheme or not parts.netloc:
+        return cleaned.partition("#")[0].rstrip("/")
+    scheme = parts.scheme.lower()
+    netloc = _normalize_netloc(parts.netloc, scheme)
+    path = parts.path.rstrip("/")
+    return urlunsplit((scheme, netloc, path, parts.query, ""))
+
+
+def _normalize_netloc(netloc: str, scheme: str) -> str:
+    userinfo, sep, hostport = netloc.rpartition("@")
+    if hostport.startswith("["):
+        host, bracket, rest = hostport[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+        norm_host = f"[{host.lower()}]" if bracket else hostport.lower()
+    else:
+        host, _, port = hostport.partition(":")
+        norm_host = host.lower()
+    default_port = {"http": "80", "https": "443"}.get(scheme)
+    port_part = f":{port}" if port and port != default_port else ""
+    return f"{userinfo}{sep}{norm_host}{port_part}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,8 +387,20 @@ class Pages:
         # two may fetch the same page at once; the second simply wins.
         self._lock = threading.Lock()
 
+    def has(self, url: str) -> bool:
+        """True when ``url`` is already in the cache and has not expired."""
+        key = normalize_url(url)
+        with self._lock:
+            cached = self._texts.get(key)
+            if cached is None:
+                return False
+            if _now() - cached[0] >= PAGE_TTL:
+                del self._texts[key]
+                return False
+            return True
+
     def text(self, url: str) -> str:
-        key = url.strip().partition("#")[0].rstrip("/")
+        key = normalize_url(url)
         with self._lock:
             cached = self._texts.pop(key, None)
             if cached is not None and _now() - cached[0] < PAGE_TTL:

@@ -36,7 +36,8 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
     """No user config, and chats go to a temp directory."""
-    monkeypatch.setenv("LLM_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.delenv("LLM_CONFIG", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     yield tmp_path
     for key in launch.ENV_KEYS:  # serve() leaves its settings in the environment

@@ -175,3 +175,56 @@ def test_a_sub_agent_report_updates_its_item() -> None:
     ledger = Ledger.from_messages(messages)
     assert ledger.status_of("Lilia") == "dead_end"
     assert "No menu online. (sub-agent)" in ledger.render()
+
+
+def test_empty_status_and_non_string_fields_are_rejected() -> None:
+    with pytest.raises(ValueError, match="status"):
+        _ledger({"item": "x", "status": ""})
+    with pytest.raises(ValueError, match="finding"):
+        _ledger({"item": "x", "finding": ["a", "b"]})
+    with pytest.raises(ValueError, match="source"):
+        _ledger({"item": "x", "source": 123})
+
+
+def test_readding_existing_items_reports_already_in_notes() -> None:
+    ledger = _ledger({"items": ["Via Carota"]})
+    reply = ledger.apply({"items": ["Via Carota"]})
+    assert reply == "Recorded: already in notes."
+
+
+def test_source_only_finding_has_clean_bullet() -> None:
+    rendered = _ledger({"item": "x", "source": "https://a.com"}).render()
+    assert "  - https://a.com\n" in rendered
+    assert "  -  (" not in rendered
+
+
+def test_extreme_overflow_stays_within_notes_budget() -> None:
+    from llm.ledger import NOTES_CHARS
+
+    calls = [
+        {
+            "item": f"item {i}",
+            "status": "in_progress",
+            "finding": f"long finding {i}.{j} " + "w" * 400,
+        }
+        for i in range(40)
+        for j in range(2)
+    ]
+    rendered = _ledger(*calls).render()
+    assert len(rendered) <= NOTES_CHARS
+
+
+def test_from_report_skips_bare_heading_paragraph() -> None:
+    call = ToolCall("d", "delegate", json.dumps({"task": "t", "item": "Lilia"}))
+    report = (
+        "Sub-agent report on 'Lilia' [status: done] (3 tool calls):\n\n"
+        "### Summary\n\n"
+        "Three vegetarian pastas on the dinner menu."
+    )
+    messages = [
+        Message("assistant", "", tool_calls=[call]),
+        Message("tool", report, tool_call_id="d"),
+    ]
+    rendered = Ledger.from_messages(messages).render()
+    assert "Three vegetarian pastas on the dinner menu." in rendered
+    assert "### Summary" not in rendered

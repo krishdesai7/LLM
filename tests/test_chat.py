@@ -356,3 +356,182 @@ def test_the_transcript_ends_with_the_notes(make_session: Any) -> None:
     session = make_session(tools=web_toolbox())
     session.messages = [Message("user", "go"), *_recorded({"item": "Via Carota"})]
     assert session.transcript().rstrip().endswith("Still to do: Via Carota.]")
+
+
+def test_stream_options_include_usage_and_repeated_chunk_usage_is_not_doubled(
+    make_session: Any,
+) -> None:
+    from conftest import FakeUsage
+
+    round_chunks = [
+        FakeChunk([FakeChoice(FakeDelta(content="Hi"))], FakeUsage(10, 5)),
+        FakeChunk([FakeChoice(FakeDelta(content="!"))], FakeUsage(10, 6)),
+    ]
+    session = make_session(chunks=round_chunks)
+    list(session.stream("go"))
+    assert calls_of(session)[0]["stream_options"] == {"include_usage": True}
+    assert session.last_usage is not None
+    assert (session.last_usage.prompt_tokens, session.last_usage.completion_tokens) == (
+        10,
+        6,
+    )
+
+
+def test_tool_calls_without_chunk_index_group_by_id(make_session: Any) -> None:
+    from types import SimpleNamespace
+
+    chunks = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        content=None,
+                        reasoning_content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=None,
+                                id="call_a",
+                                function=SimpleNamespace(
+                                    name="web_search", arguments='{"q": '
+                                ),
+                            )
+                        ],
+                    )
+                )
+            ],
+            usage=None,
+        ),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        content=None,
+                        reasoning_content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=None,
+                                id=None,
+                                function=SimpleNamespace(name=None, arguments='"a"}'),
+                            ),
+                            SimpleNamespace(
+                                index=None,
+                                id="call_b",
+                                function=SimpleNamespace(
+                                    name="web_search", arguments='{"q": "b"}'
+                                ),
+                            ),
+                        ],
+                    )
+                )
+            ],
+            usage=None,
+        ),
+    ]
+    session = make_session(
+        rounds=[
+            chunks,
+            [text_chunk("ok")],
+        ],
+        tools=ToolBox(
+            [Tool("web_search", "s", {"type": "object"}, lambda **kw: kw["q"])]
+        ),
+    )
+    list(session.stream("go"))
+    tool_calls = session.messages[1].tool_calls
+    assert [(c.id, c.arguments) for c in tool_calls] == [
+        ("call_a", '{"q": "a"}'),
+        ("call_b", '{"q": "b"}'),
+    ]
+
+
+def test_payload_without_leading_user_replays_turn_reasoning() -> None:
+    provider = Provider(
+        "fake", "FAKE_KEY", "https://fake.test/v1", reasoning_replay=(("", "turn"),)
+    )
+    session = chat.ChatSession(
+        ref=ModelRef(provider, "m"),
+        client=make_fake_client(),
+        messages=[Message("assistant", "prior", reasoning="thought")],
+    )
+    sent = session.payload()
+    assert sent[1]["reasoning_content"] == "thought"
+
+
+def make_fake_client() -> Any:
+    from conftest import FakeClient
+
+    return FakeClient([])
+
+
+def test_interrupted_round_drops_empty_messages_and_partial_tool_calls() -> None:
+    class FailingStream:
+        def __init__(self, items: list[Any], boom: Exception) -> None:
+            self._items = items
+            self._boom = boom
+
+        def __iter__(self) -> Any:
+            yield from self._items
+            raise self._boom
+
+        def close(self) -> None:
+            pass
+
+    # 1) Fails before any chunks -> no empty assistant message appended.
+    client_empty = type(
+        "_C",
+        (),
+        {
+            "chat": type(
+                "_Ch",
+                (),
+                {
+                    "completions": type(
+                        "_Co",
+                        (),
+                        {
+                            "create": lambda *_a, **_k: FailingStream(
+                                [], RuntimeError("net")
+                            )
+                        },
+                    )()
+                },
+            )()
+        },
+    )()
+    s1 = chat.ChatSession(ref=ModelRef(PROVIDER, "m"), client=client_empty)
+    with pytest.raises(RuntimeError, match="net"):
+        list(s1.stream("hi"))
+    assert [(m.role, m.content) for m in s1.messages] == [("user", "hi")]
+
+    # 2) Fails mid-tool-call -> partial tool call dropped, text preserved.
+    partial_chunks = [
+        text_chunk("partial "),
+        *tool_call_chunks("web_search", '{"query": "incomplete', call_id="c1"),
+    ]
+    client_mid = type(
+        "_C",
+        (),
+        {
+            "chat": type(
+                "_Ch",
+                (),
+                {
+                    "completions": type(
+                        "_Co",
+                        (),
+                        {
+                            "create": lambda *_a, **_k: FailingStream(
+                                partial_chunks, RuntimeError("drop")
+                            )
+                        },
+                    )()
+                },
+            )()
+        },
+    )()
+    s2 = chat.ChatSession(ref=ModelRef(PROVIDER, "m"), client=client_mid)
+    with pytest.raises(RuntimeError, match="drop"):
+        list(s2.stream("hi"))
+    assert len(s2.messages) == 2
+    assert s2.messages[1].content == "partial"
+    assert s2.messages[1].tool_calls == []

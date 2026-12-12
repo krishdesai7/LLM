@@ -18,7 +18,7 @@ import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator, Mapping
@@ -97,7 +97,7 @@ class Provider:
         if key is None:
             msg: str = (
                 f"{self.title} needs an API key: set {self.env_var} in your "
-                f"environment (or in .env)."
+                "environment."
             )
             raise MissingAPIKeyError(msg)
         return key
@@ -289,25 +289,34 @@ class Registry:
     def load(cls, path: Path | None = None) -> Self:
         """Build a registry, layering ``config.toml`` over the built-ins."""
         providers: dict[str, Provider] = {p.name: p for p in _BUILTIN_PROVIDERS}
-        data: Mapping[str, Any] = _read_config(
-            path=path if path is not None else config_path()
-        )
+        resolved = path if path is not None else config_path()
+        explicit_env = path is None and bool(os.environ.get("LLM_CONFIG"))
+        data: Mapping[str, Any] = _read_config(resolved, require=explicit_env)
 
         for name, raw in _table(data, key="providers").items():
+            _validate_provider_name(name)
             providers[name] = _provider_from_config(
                 name, raw, existing=providers.get(name)
             )
 
-        aliases: dict[str, str] = {
-            str(object=k): str(object=v)
-            for k, v in _table(data, key="aliases").items()
-            if str(object=v).strip()
-        }
+        aliases: dict[str, str] = {}
+        for k, v in _table(data, key="aliases").items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                msg = "[aliases] entries must map string alias names to string targets"
+                raise LLMError(msg)
+            cleaned = v.strip()
+            if cleaned:
+                aliases[k] = cleaned
+
         default: Any | None = data.get("default_model")
+        if default is not None and not isinstance(default, str):
+            msg = "default_model must be a string"
+            raise LLMError(msg)
+        default_model = default.strip() or None if isinstance(default, str) else None
         return cls(
             providers=providers,
             aliases=aliases,
-            default_model=str(object=default) if default else None,
+            default_model=default_model,
         )
 
     # -- lookup ------------------------------------------------------------
@@ -338,11 +347,17 @@ class Registry:
             msg = "no model given"
             raise UnknownModelError(msg)
 
-        for _ in range(len(self.aliases) + 1):
-            target: str | None = self.aliases.get(name)
-            if target is None or target == name:
+        seen: list[str] = [name]
+        while (target := self.aliases.get(name)) is not None:
+            nxt: str = target.strip()
+            if nxt == name:
                 break
-            name: str = target.strip()
+            if nxt in seen:
+                chain = " -> ".join([*seen, nxt])
+                msg = f"alias cycle in config: {chain}"
+                raise UnknownModelError(msg)
+            seen.append(nxt)
+            name = nxt
 
         if "/" in name:
             head, _, tail = name.partition("/")
@@ -392,8 +407,11 @@ def _prefix_hint(model_id: str) -> str | None:
     return _PREFIX_HINTS[best] if best is not None else None
 
 
-def _read_config(path: Path) -> Mapping[str, Any]:
+def _read_config(path: Path, *, require: bool = False) -> Mapping[str, Any]:
     if not path.is_file():
+        if require:
+            msg = f"config file not found at {path} ($LLM_CONFIG)"
+            raise LLMError(msg)
         return {}
     try:
         return tomllib.loads(path.read_text(encoding="utf-8"))
@@ -403,48 +421,115 @@ def _read_config(path: Path) -> Mapping[str, Any]:
 
 
 def _table(data: Mapping[str, Any], key: str) -> Mapping[str, Any]:
-    value: Any | None = data.get(key)
-    return value if isinstance(value, dict) else {}
+    if key not in data:
+        return {}
+    value: Any = data[key]
+    if not isinstance(value, dict):
+        msg = f"[{key}] must be a table"
+        raise LLMError(msg)
+    return value
+
+
+def _validate_provider_name(name: str) -> None:
+    if (
+        not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\0" in name
+        or ".." in name
+    ):
+        msg = f"invalid provider name {name!r}"
+        raise LLMError(msg)
+
+
+def _require_str(value: Any, field_name: str, section: str) -> str:
+    if not isinstance(value, str):
+        msg = f"[{section}] {field_name} must be a string"
+        raise LLMError(msg)
+    return value
+
+
+def _config_headers(
+    raw: Mapping[str, Any], name: str, existing: Provider | None
+) -> dict[str, str]:
+    if "headers" not in raw:
+        return dict(existing.headers) if existing else {}
+    headers = raw["headers"]
+    if not isinstance(headers, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+    ):
+        msg = f"[providers.{name}.headers] must be a table of strings"
+        raise LLMError(msg)
+    return dict(headers)
+
+
+def _config_replay(
+    raw: Mapping[str, Any], name: str, existing: Provider | None
+) -> tuple[tuple[str, ReasoningReplay], ...]:
+    base = existing.reasoning_replay if existing else ()
+    if "reasoning_replay" not in raw:
+        return base
+    spec = raw["reasoning_replay"]
+    items = list(spec.items()) if isinstance(spec, dict) else spec
+    if not isinstance(items, list):
+        msg = (
+            f"[providers.{name}.reasoning_replay] must be a table or "
+            "list of [prefix, mode] pairs"
+        )
+        raise LLMError(msg)
+    custom: list[tuple[str, ReasoningReplay]] = []
+    for entry in items:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            msg = f"[providers.{name}.reasoning_replay] entries must be [prefix, mode]"
+            raise LLMError(msg)
+        prefix, mode = entry
+        if not isinstance(prefix, str) or mode not in {"none", "turn", "all"}:
+            msg = (
+                f"[providers.{name}.reasoning_replay] mode must be one of "
+                "'none', 'turn', 'all'"
+            )
+            raise LLMError(msg)
+        custom.append((prefix, cast("ReasoningReplay", mode)))
+    return (*custom, *base)
 
 
 def _provider_from_config(
     name: str, raw: Mapping[str, Any], existing: Provider | None
 ) -> Provider:
+    section = f"providers.{name}"
     if not isinstance(raw, dict):
-        msg: str = f"[providers.{name}] must be a table"
+        msg: str = f"[{section}] must be a table"
         raise LLMError(msg)
 
-    def pick(field_name: str, default: Any) -> Any:
-        return raw.get(field_name, default)
-
-    env_var: Any = pick(
-        field_name="env_var", default=existing.env_var if existing else None
-    )
-    base_url: Any = pick(
-        field_name="base_url", default=existing.base_url if existing else None
-    )
+    env_var: Any = raw.get("env_var", existing.env_var if existing else None)
+    base_url: Any = raw.get("base_url", existing.base_url if existing else None)
     if not env_var or not base_url:
-        msg = f"[providers.{name}] needs both env_var and base_url"
+        msg = f"[{section}] needs both env_var and base_url"
         raise LLMError(msg)
+    env_str = _require_str(env_var, "env_var", section)
+    url_str = _require_str(base_url, "base_url", section)
+    if not env_str.strip() or not url_str.strip():
+        msg = f"[{section}] needs both env_var and base_url"
+        raise LLMError(msg)
+
+    label_raw = raw.get("label", existing.label if existing else "")
+    label = _require_str(label_raw, "label", section)
+    if "fallback_key" in raw:
+        fallback_key: str | None = _require_str(
+            raw["fallback_key"], "fallback_key", section
+        )
+    else:
+        fallback_key = existing.fallback_key if existing else None
 
     return Provider(
         name=name,
-        env_var=str(object=env_var),
-        base_url=str(object=base_url),
-        label=str(
-            object=pick(field_name="label", default=existing.label if existing else "")
-        ),
-        fallback_key=(
-            str(object=raw["fallback_key"])
-            if "fallback_key" in raw
-            else (existing.fallback_key if existing else None)
-        ),
-        headers=dict(
-            pick(
-                field_name="headers", default=dict(existing.headers) if existing else {}
-            )
-        ),
-        reasoning_replay=existing.reasoning_replay if existing else (),
+        env_var=env_str,
+        base_url=url_str,
+        label=label,
+        fallback_key=fallback_key,
+        headers=_config_headers(raw, name, existing),
+        reasoning_replay=_config_replay(raw, name, existing),
     )
 
 

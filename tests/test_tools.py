@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import threading
 from typing import TYPE_CHECKING
 
-from llm import web
-from llm.tools import Tool, ToolBox, web_toolbox
+from llm import reddit, web
+from llm.tools import Tool, ToolBox, fetch_url_tool, find_in_page_tool, web_toolbox
 
 if TYPE_CHECKING:
     from typing import Any
@@ -408,12 +409,12 @@ def test_a_read_resets_the_streak() -> None:
     assert not any("without reading" in output for output in outputs)
 
 
-def test_a_note_resets_the_streak_too() -> None:
+def test_a_note_does_not_reset_the_streak() -> None:
     box = _reading_box()
     for i in range(7):
         _search(box, f"q{i}")
     box.call("record", json.dumps({"item": "Via Carota"}))
-    assert "without reading" not in _search(box, "after")
+    assert "without reading" in _search(box, "after")
 
 
 def test_a_repeat_answered_from_memory_is_neutral() -> None:
@@ -437,3 +438,196 @@ def test_a_new_turn_starts_the_count_again() -> None:
         _search(box, f"q{i}")
     box.start_turn()
     assert "without reading" not in _search(box, "next turn")
+
+
+# -- deduplication, caching, concurrency & validation ------------------------
+
+
+def test_dedup_binds_default_arguments_and_normalizes_urls() -> None:
+    runs: list[tuple[str, int]] = []
+
+    def fetch(url: str, offset: int = 0) -> str:
+        runs.append((url, offset))
+        return f"content {url} @{offset}"
+
+    tool = Tool(
+        "fetch_url",
+        "fetch",
+        {
+            "type": "object",
+            "properties": {"url": {"type": "string"}, "offset": {"type": "integer"}},
+            "required": ["url"],
+        },
+        fetch,
+    )
+    box = ToolBox([tool])
+    first = box.call("fetch_url", json.dumps({"url": "https://Example.COM:443/Path/"}))
+    second = box.call(
+        "fetch_url", json.dumps({"url": "HTTPS://example.com/Path#frag", "offset": 0})
+    )
+    assert len(runs) == 1
+    assert "same call as #1" in second
+    assert first in second
+    assert box.events["refused"] == 1
+
+    # URL path case stays sensitive.
+    box.call("fetch_url", json.dumps({"url": "https://example.com/path"}))
+    assert len(runs) == 2
+
+
+def test_dedup_normalizes_lists_and_dicts_recursively() -> None:
+    calls: list[Any] = []
+
+    def record(items: list[str] | None = None) -> str:
+        calls.append(items)
+        return "Recorded."
+
+    box = ToolBox([Tool("record", "record", {"type": "object"}, record)])
+    box.call("record", json.dumps({"items": ["  Via  Carota ", "Lilia"]}))
+    out = box.call("record", json.dumps({"items": ["via carota", "LILIA"]}))
+    assert len(calls) == 1
+    assert "same call as #1" in out
+
+
+def test_cached_pages_bypass_host_block_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = web.Pages()
+
+    def fake_read(url: str) -> str:
+        if "cached" in url:
+            return "line one\nmenu item vegetarian"
+        raise web.FetchError("blocked", url, status=403)
+
+    monkeypatch.setattr(web, "read", fake_read)
+    monkeypatch.setattr(web, "page_chars", lambda _url: 10)
+    box = ToolBox([fetch_url_tool(pages), find_in_page_tool(pages)], pages=pages)
+    assert box.call(
+        "fetch_url", json.dumps({"url": "https://site.example/cached"})
+    ).startswith("line one")
+    assert box.call(
+        "fetch_url", json.dumps({"url": "https://site.example/bad1"})
+    ).startswith("Error:")
+    assert box.call(
+        "fetch_url", json.dumps({"url": "https://site.example/bad2"})
+    ).startswith("Error:")
+
+    # Cached page still allows find_in_page and fetch_url paging despite block limit.
+    found = box.call(
+        "find_in_page",
+        json.dumps({"url": "https://site.example/cached/", "query": "vegetarian"}),
+    )
+    assert "vegetarian" in found
+    paged = box.call(
+        "fetch_url",
+        json.dumps({"url": "HTTPS://SITE.EXAMPLE/cached", "offset": 9}),
+    )
+    assert "menu item" in paged
+
+    # Uncached URL on the same host is still refused.
+    refused = box.call("fetch_url", json.dumps({"url": "https://site.example/bad3"}))
+    assert "blocked calls #2, #3" in refused
+
+
+def test_reddit_give_up_blocks_across_reddit_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = web.Pages()
+
+    def fail_read(_url: str) -> str:
+        raise web.WebError(f"down. {reddit.GIVE_UP}")
+
+    monkeypatch.setattr(web, "read", fail_read)
+    box = ToolBox([fetch_url_tool(pages)], pages=pages)
+    assert "Error:" in box.call(
+        "fetch_url", json.dumps({"url": "https://www.reddit.com/r/a"})
+    )
+    assert "Error:" in box.call("fetch_url", json.dumps({"url": "https://redd.it/xyz"}))
+    third = box.call("fetch_url", json.dumps({"url": "https://old.reddit.com/r/b"}))
+    assert "reddit.com blocked calls #1, #2" in third
+
+
+def test_concurrent_identical_calls_share_one_execution() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    runs = 0
+    lock = threading.Lock()
+
+    def slow(query: str) -> str:
+        nonlocal runs
+        with lock:
+            runs += 1
+        entered.set()
+        release.wait(timeout=2)
+        return f"hit:{query}"
+
+    parent = ToolBox(
+        [
+            Tool(
+                "web_search",
+                "s",
+                {"type": "object", "properties": {"query": {"type": "string"}}},
+                slow,
+            )
+        ]
+    )
+    child_a, child_b = parent.child(), parent.child()
+    results: list[str] = []
+
+    def worker(box: ToolBox, q: str) -> None:
+        results.append(box.call("web_search", json.dumps({"query": q})))
+
+    t1 = threading.Thread(target=worker, args=(child_a, "ramen"))
+    t2 = threading.Thread(target=worker, args=(child_b, "  RAMEN "))
+    t1.start()
+    assert entered.wait(timeout=2)
+    t2.start()
+    # Give t2 a brief moment to enter inflight wait, then release t1.
+    threading.Event().wait(0.02)
+    release.set()
+    t1.join(timeout=2)
+    t2.join(timeout=2)
+    assert runs == 1
+    assert len(results) == 2
+    assert any("hit:ramen" == r for r in results)
+    assert any("same call as #1" in r and "hit:ramen" in r for r in results)
+
+
+def test_builtin_tools_reject_invalid_argument_types() -> None:
+    box = web_toolbox()
+    out1 = box.call("web_search", json.dumps({"query": "ok", "count": True}))
+    assert out1.startswith("Error: count must be an integer.")
+    out2 = box.call("fetch_url", json.dumps({"url": "https://a.com", "offset": False}))
+    assert out2.startswith("Error: offset must be an integer.")
+    out3 = box.call("find_in_page", json.dumps({"url": 123, "query": "x"}))
+    assert out3.startswith("Error: url must be a string.")
+    out4 = box.call(
+        "find_in_page", json.dumps({"url": "https://a.com", "query": ["x"]})
+    )
+    assert out4.startswith("Error: query must be a string.")
+
+
+def test_usage_example_handles_array_and_object() -> None:
+    tool = Tool(
+        "batch",
+        "batch",
+        {
+            "type": "object",
+            "properties": {
+                "items": {"type": "array"},
+                "options": {"type": "object"},
+            },
+            "required": ["items", "options"],
+        },
+        lambda **_: "ok",
+    )
+    usage = tool.usage()
+    assert '"items": ["example"]' in usage
+    assert '"options": {}' in usage
+
+
+def test_child_exclude_drops_named_tools() -> None:
+    box = web_toolbox()
+    child = box.child(exclude=("record",))
+    assert "record" not in child
+    assert child.names == ["web_search", "fetch_url", "find_in_page"]
