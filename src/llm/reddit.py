@@ -19,6 +19,7 @@ import shutil
 
 # ruff: ignore[suspicious-subprocess-import] - only to start a local Redlib
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -53,8 +54,9 @@ FEED_MAX_WAIT = 65.0
 REDLIB_START_WAIT = 10.0
 
 _SITE = "https://www.reddit.com"
-#: Loopback host names, and the address Redlib should bind for each.
-_LOCAL_HOSTS = {"127.0.0.1": "127.0.0.1", "localhost": "127.0.0.1", "::1": "::1"}
+#: Loopback host names, and the address Redlib should bind for each. Redlib
+#: joins address and port as ``address:port``, so IPv6 needs its brackets.
+_LOCAL_HOSTS = {"127.0.0.1": "127.0.0.1", "localhost": "127.0.0.1", "::1": "[::1]"}
 #: The Redlib this session started, if any; stopped when the session exits.
 _launched: list[subprocess.Popen[bytes]] = []
 _start_lock = threading.Lock()
@@ -117,15 +119,20 @@ def read(url: str) -> str:
     if base is None:
         return _via_feed(path)
     text = _try_redlib(base, path)
-    if text is None and _start_redlib(base):
-        text = _try_redlib(base, path)
     if text is not None:
         return text
+    problem = _start_redlib(base)
+    if problem is None:
+        text = _try_redlib(base, path)
+        if text is not None:
+            return text
+        problem = "it started, then stopped answering"
+    unreachable = f"Redlib at {base} is unreachable ({problem})"
     notice = (
-        f"(Redlib at {base} is unreachable, so this came from Reddit's "
-        "feed, which carries only some of the comments.)\n\n"
+        f"({unreachable}, so this came from Reddit's feed, which carries only "
+        "some of the comments.)\n\n"
     )
-    return notice + _via_feed(path)
+    return notice + _via_feed(path, redlib_problem=unreachable)
 
 
 def _path_of(url: str) -> str:
@@ -169,8 +176,9 @@ def _launch_command(base: str) -> list[str] | None:
     return [binary, "--address", address, "--port", str(parsed.port)]
 
 
-def _start_redlib(base: str) -> bool:
-    """Start Redlib for the rest of the session; True once it is answering.
+def _start_redlib(base: str) -> str | None:
+    """Start Redlib for the rest of the session: None once it is answering,
+    otherwise why it is not.
 
     This also covers a Redlib that another chat started and took with it on
     exit. One we started ourselves that has stopped answering is left alone.
@@ -180,30 +188,57 @@ def _start_redlib(base: str) -> bool:
         return _start_locked(base)
 
 
-def _start_locked(base: str) -> bool:
+def _start_locked(base: str) -> str | None:
     if _answering(base, timeout=1.0):  # another thread got there first
-        return True
+        return None
     command = _launch_command(base)
-    if command is None or any(proc.poll() is None for proc in _launched):
-        return False
-    # ruff: ignore[subprocess-without-shell-equals-true] - fixed argv; the URL
-    # comes from the user's environment and only its loopback port is used
-    proc = subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        # its own process group, so ctrl-c in the chat doesn't reach it
-        start_new_session=True,
-    )
-    _launched.append(proc)
-    atexit.register(_stop, proc)
-    deadline = time.monotonic() + REDLIB_START_WAIT
-    while proc.poll() is None and time.monotonic() < deadline:
-        if _answering(base, timeout=1.0):
-            return True
-        _sleep(0.1)
-    return False
+    if command is None:
+        return _not_startable(base)
+    if any(proc.poll() is None for proc in _launched):
+        return "the Redlib this session started is running but not answering"
+    # A file, not a pipe: nothing drains a pipe once Redlib is up, and a full
+    # one would stall it. Only read if it dies, to say why.
+    with tempfile.TemporaryFile() as log:
+        # ruff: ignore[subprocess-without-shell-equals-true] - fixed argv; the
+        # URL comes from the user's environment and only its loopback port is used
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+            # its own process group, so ctrl-c in the chat doesn't reach it
+            start_new_session=True,
+        )
+        _launched.append(proc)
+        atexit.register(_stop, proc)
+        deadline = time.monotonic() + REDLIB_START_WAIT
+        while proc.poll() is None and time.monotonic() < deadline:
+            if _answering(base, timeout=1.0):
+                return None
+            _sleep(0.1)
+        code = proc.poll()
+        if code is None:
+            return f"started, but not answering after {REDLIB_START_WAIT:g}s"
+        log.seek(0)
+        reason = _last_words(log.read().decode(errors="replace"))
+    return f"it exited on startup with code {code}" + (f": {reason}" if reason else "")
+
+
+def _not_startable(base: str) -> str:
+    parsed = urlparse(base)
+    if parsed.hostname not in _LOCAL_HOSTS or parsed.port is None:
+        return "not a loopback address with a port, so it can't be started here"
+    return "the redlib binary isn't on PATH, so it can't be started"
+
+
+def _last_words(log: str) -> str:
+    """The line of a dead Redlib's output that says why, such as a panic message."""
+    lines = [
+        line.strip()
+        for line in log.splitlines()
+        if line.strip() and not line.startswith("note: ")
+    ]
+    return lines[-1][:300] if lines else ""
 
 
 def _stop(proc: subprocess.Popen[bytes]) -> None:
@@ -447,7 +482,7 @@ def _short_date(title: str) -> str:
 _ATOM = "{http://www.w3.org/2005/Atom}"
 
 
-def _via_feed(path: str) -> str:
+def _via_feed(path: str, *, redlib_problem: str | None = None) -> str:
     route, _, query = path.partition("?")
     url = f"{_SITE}{route}.rss" + (f"?{query}" if query else "")
     for attempt in range(2):
@@ -461,10 +496,14 @@ def _via_feed(path: str) -> str:
                 _sleep(_reset_seconds(exc.response))
             continue
         return render_feed(response.text, thread="/comments/" in route)
-    msg = (
-        "Reddit's feed is rate-limited (about one page a minute). Set "
-        f"{REDDIT_URL_VAR} to a Redlib instance to read Reddit without the limit."
-    )
+    limited = "Reddit's feed is rate-limited (about one page a minute)"
+    if redlib_problem is not None:
+        msg = f"{redlib_problem}; the fallback, {limited}."
+    else:
+        msg = (
+            f"{limited}. Set {REDDIT_URL_VAR} to a Redlib instance to read Reddit "
+            "without the limit."
+        )
     raise web.WebError(msg)
 
 

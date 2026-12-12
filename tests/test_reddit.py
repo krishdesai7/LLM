@@ -129,7 +129,8 @@ def _no_instance(monkeypatch: pytest.MonkeyPatch) -> None:
 class _FakeRedlib:
     """Stands in for ``subprocess.Popen``; Redlib "answers" once launched."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, exits: bool = False) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, exits: str = "") -> None:
+        """``exits``, if given, is what Redlib prints before dying on startup."""
         self.launches: list[tuple[list[str], dict[str, Any]]] = []
         self.exits = exits
         self.stopped_at_exit: list[object] = []
@@ -144,6 +145,8 @@ class _FakeRedlib:
 
     def _popen(self, command: list[str], **kwargs: Any) -> Self:
         self.launches.append((command, kwargs))
+        if self.exits:
+            kwargs["stderr"].write(self.exits.encode())
         return self
 
     def _at_exit(self, _func: Any, proc: Any) -> None:
@@ -324,11 +327,65 @@ def test_a_redlib_that_exits_falls_back_to_the_feed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
-    redlib = _FakeRedlib(monkeypatch, exits=True)
+    redlib = _FakeRedlib(monkeypatch, exits=PANIC)
     _serve(monkeypatch, _thread_once_running(redlib))
     text = web.fetch(THREAD_URL)
     assert "unreachable" in text
+    assert "exited on startup with code 1: Cannot parse ::1:8089 as address" in text
     assert "Via Carota" in text
+
+
+PANIC = """Running Redlib v0.36.0 on ::1:8089!
+
+thread 'main' panicked at src/server.rs:387:56:
+Cannot parse ::1:8089 as address (example format: 0.0.0.0:8080)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+"""
+
+
+def test_an_ipv6_loopback_is_bound_with_brackets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://[::1]:8089")
+    redlib = _FakeRedlib(monkeypatch)
+    _serve(monkeypatch, _thread_once_running(redlib))
+    web.fetch(THREAD_URL)
+    [(command, _options)] = redlib.launches
+    assert command == ["/bin/redlib", "--address", "[::1]", "--port", "8089"]
+
+
+def test_a_missing_binary_is_named_as_the_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
+    _serve(monkeypatch, _feed_or_refused)
+    assert "redlib binary isn't on PATH" in web.fetch(THREAD_URL)
+
+
+def test_a_failed_redlib_and_a_rate_limited_feed_say_both(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
+    _FakeRedlib(monkeypatch, exits=PANIC)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "127.0.0.1":
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(429, headers={"x-ratelimit-reset": "9"})
+
+    _serve(monkeypatch, handler)
+    with pytest.raises(web.WebError) as caught:
+        web.fetch(THREAD_URL)
+    message = str(caught.value)
+    assert "exited on startup" in message
+    assert "rate-limited" in message
+    assert reddit.REDDIT_URL_VAR not in message  # it is already set
+
+
+def _feed_or_refused(request: httpx.Request) -> httpx.Response:
+    if request.url.host == "www.reddit.com":
+        return httpx.Response(200, text=FEED_XML)
+    raise httpx.ConnectError("connection refused")
 
 
 @pytest.mark.parametrize(
