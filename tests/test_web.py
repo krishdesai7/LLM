@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 from typing import TYPE_CHECKING, override
 
 import httpx
@@ -764,3 +765,39 @@ def test_search_client_pools_default_httpx_clients() -> None:
     with web._search_client() as second:
         assert second is first
     web._close_pooled_clients()
+
+
+@pytest.mark.parametrize("status", [200, 429])
+def test_compressed_redirect(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    def handler(request: Request) -> Response:
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "https://new.example/a/b"})
+        return httpx.Response(
+            status,
+            headers={
+                "Content-Encoding": "gzip",
+                "Content-Type": "text/html; charset=utf-8",
+            },
+            stream=httpx.ByteStream(gzip.compress('<a href="more">café</a>'.encode())),
+        )
+
+    _serve(monkeypatch, handler)
+    monkeypatch.setattr(web, "_assert_public", lambda _url: ["93.184.216.34"])
+    if status == 200:
+        assert web.fetch("https://example.org/") == "café (https://new.example/a/more)"
+    else:
+        with pytest.raises(web.FetchError) as caught:
+            web.fetch("https://example.org/")
+        assert caught.value.status == status
+
+
+def test_html_preserves_boundaries_and_document_base() -> None:
+    html = (
+        '<head><base href="../archive/"></head><table><tr><th>Year</th><th>N</th></tr>'
+        "<tr><td>7</td><td>12</td></tr></table><b>no</b> <em>effect</em>"
+        '<a href="more">Details</a>'
+    )
+    text = web.html_to_text(html, base_url="https://site.example/a/b")
+    assert "Year | N\n7 | 12" in text
+    assert "no effect" in text
+    assert "https://site.example/archive/more" in text

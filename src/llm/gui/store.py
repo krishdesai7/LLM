@@ -389,7 +389,8 @@ def _parse(path: Path) -> StoredChat | None:
     except OSError:
         return None
 
-    meta, body = _fold_lines(text.splitlines())
+    # JSON permits literal Unicode line separators inside strings.
+    meta, body = _fold_lines(text.split("\n"))
     if meta is None or body.settings is None:
         return None
     return StoredChat(

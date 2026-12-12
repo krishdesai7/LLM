@@ -631,3 +631,28 @@ def test_child_exclude_drops_named_tools() -> None:
     child = box.child(exclude=("record",))
     assert "record" not in child
     assert child.names == ["web_search", "fetch_url", "find_in_page"]
+
+
+def test_bad_views_are_isolated_before_acquisition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads: list[str] = []
+
+    def read(url: str) -> str:
+        reads.append(url)
+        return "valid"
+
+    monkeypatch.setattr(web, "read", read)
+    box = web_toolbox()
+    url = "https://a.example/"
+    for args in (
+        {"url": "https://[broken"},
+        {"url": "https://a.example:bad/"},
+        {"url": url, "offset": -1},
+    ):
+        assert box.call("fetch_url", json.dumps(args)).startswith("Error:")
+    assert box.call("find_in_page", json.dumps({"url": url, "query": " "})).startswith(
+        "Error:"
+    )
+    assert not reads
+    assert box.call("fetch_url", json.dumps({"url": url})) == "valid"

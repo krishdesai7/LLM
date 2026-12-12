@@ -27,6 +27,7 @@ import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import urlsplit
 
 from . import ledger, reddit, repair, web
 
@@ -230,7 +231,13 @@ class ToolBox:
             memory.count += 1
             number = memory.count
         refused = self.events["refused"]
-        output = self._dispatch(name, arguments, number)
+        try:
+            output = self._dispatch(name, arguments, number)
+        except ToolInputError as exc:
+            output = f"Error: {exc}."
+        # ruff: ignore[blind-except] - contain failures during dispatch too
+        except Exception as exc:
+            output = f"Error: {type(exc).__name__}: {exc}"
         if (
             self.events["refused"] == refused
         ):  # an answer from memory counts for neither
@@ -285,8 +292,14 @@ class ToolBox:
             return f"Error: arguments were not valid JSON ({exc}).\n{tool.usage()}"
         if repaired:
             self.events["repaired"] += 1
-        key = _call_key(tool, kwargs)
         url = kwargs.get("url")
+        if isinstance(url, str):
+            try:
+                parsed = urlsplit(url.strip())
+                _ = parsed.port  # validates syntax and range
+            except ValueError as exc:
+                raise ToolInputError(f"invalid URL ({exc})") from exc
+        key = _call_key(tool, kwargs)
         host = _block_host(url)
         bypass = (
             self._pages is not None
@@ -410,6 +423,8 @@ def _is_host_block(error: Exception | None, output: str) -> bool:
 def _require_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str):
         raise ToolInputError(f"{field_name} must be a string")
+    if not value.strip():
+        raise ToolInputError(f"{field_name} cannot be blank")
     return value
 
 
@@ -497,6 +512,8 @@ def fetch_url_tool(pages: web.Pages) -> Tool:
     def run(url: str, offset: int = 0) -> str:
         target = _require_str(url, "url")
         start = _require_int(offset, "offset")
+        if start < 0:
+            raise ToolInputError("offset must be non-negative")
         return web.window(pages.text(target), start, web.page_chars(target))
 
     return Tool(

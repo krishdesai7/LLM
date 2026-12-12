@@ -371,7 +371,7 @@ def _extract_response(url: str, response: httpx.Response) -> str:
         raise FetchError("rejected", url, detail=f"binary content ({mime})")
     body = response.text
     is_html = "html" in mime
-    text = (html_to_text(body, base_url=url) if is_html else body).strip()
+    text = (html_to_text(body, base_url=str(response.url)) if is_html else body).strip()
     if is_html and len(text) < _CHALLENGE_MAX_CHARS:
         if (checker := _bot_check(response)) is not None:
             raise FetchError("blocked", url, detail=f"a bot check from {checker}")
@@ -678,11 +678,16 @@ def _fetch_hop(
             if index + 1 < len(targets):
                 continue
             raise
+        # iter_bytes already decoded the bounded body. Rebuild its headers
+        # and expose the logical document URL, never the pinned IP.
+        headers = response.headers.copy()
+        for name in ("content-encoding", "content-length", "transfer-encoding"):
+            headers.pop(name, None)
         built = httpx.Response(
             status_code=response.status_code,
-            headers=response.headers,
+            headers=headers,
             content=body,
-            request=response.request,
+            request=httpx.Request("GET", current),
         )
         built.raise_for_status()
         return built, None
@@ -978,10 +983,12 @@ class _TextExtractor(HTMLParser):
     def __init__(self, *, base_url: str | None = None) -> None:
         super().__init__(convert_charrefs=True)
         self._base_url = base_url
+        self._has_base = False
+        self._in_row = False
         self._segments: list[str] = []
         self._parts: list[str] = []
         self._pre_parts: list[str] = []
-        self._skip_depth = 0
+        self._skipped: list[str] = []
         self._pre_depth = 0
         self._link_href: str | None = None
         self._link_text: list[str] = []
@@ -1000,32 +1007,48 @@ class _TextExtractor(HTMLParser):
                 self._segments.append("\n".join(lines))
             self._pre_parts.clear()
 
+    def _set_base(self, attrs: list[tuple[str, str | None]]) -> None:
+        if self._has_base or self._skipped not in ([], ["head"]):
+            return
+        if base := _link_target(dict(attrs).get("href") or "", self._base_url):
+            self._base_url = base
+            self._has_base = True
+
     @override
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in _SKIP_TAGS:
-            self._skip_depth += 1
+        if tag == "base":
+            self._set_base(attrs)
             return
-        if self._skip_depth:
+        if tag in _SKIP_TAGS:
+            self._skipped.append(tag)
+            return
+        if self._skipped:
             return
         if tag == "pre":
             self._flush_normal()
             self._pre_depth += 1
             return
-        if tag == "a":
+        if tag in {"th", "td"}:
+            if self._in_row:
+                self._parts.append(" | ")
+            self._in_row = True
+        elif tag == "a":
             href = dict(attrs).get("href") or ""
             self._link_href = _link_target(href, self._base_url)
             self._link_text = []
         elif tag in _BREAK_TAGS:
+            if tag == "tr":
+                self._in_row = False
             target = self._pre_parts if self._pre_depth else self._parts
             target.append("\n")
 
     @override
     def handle_endtag(self, tag: str) -> None:
         if tag in _SKIP_TAGS:
-            if self._skip_depth:
-                self._skip_depth -= 1
+            if self._skipped:
+                self._skipped.pop()
             return
-        if self._skip_depth:
+        if self._skipped:
             return
         if tag == "pre":
             self._end_pre()
@@ -1053,14 +1076,14 @@ class _TextExtractor(HTMLParser):
 
     @override
     def handle_data(self, data: str) -> None:
-        if self._skip_depth:
+        if self._skipped:
             return
         if self._link_href:
             self._link_text.append(data)
         if self._pre_depth:
             self._pre_parts.append(data)
-        elif data.strip():
-            self._parts.append(data)
+        else:
+            self._parts.append(data if data.strip() else " ")
 
     def text(self) -> str:
         self._flush_normal()
@@ -1075,7 +1098,10 @@ def _link_target(href: str, base_url: str | None) -> str | None:
     if cleaned.lower().startswith(("javascript:", "data:", "vbscript:")):
         return None
     if base_url:
-        resolved = urljoin(base_url, cleaned)
+        try:
+            resolved = urljoin(base_url, cleaned)
+        except ValueError:
+            return None
         return resolved if resolved.startswith(("http://", "https://")) else None
     if cleaned.startswith("//"):
         return f"https:{cleaned}"

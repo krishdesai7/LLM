@@ -470,3 +470,10 @@ def test_spent_of_uses_memory_cache_across_reads(
     assert store.summary(chat_id).model == "fake/fake-1"
     # summary() parses once at most for the unchanged file; spent_of never re-parsed.
     assert parses <= 1
+
+
+def test_unicode_separators_inside_messages(store: ChatStore) -> None:
+    chat_id = store.create(SETTINGS)
+    message = Message("assistant", "a\u0085b\u2028c\u2029d")
+    store.append_message(chat_id, message)
+    assert store.load(chat_id).messages == [message]
