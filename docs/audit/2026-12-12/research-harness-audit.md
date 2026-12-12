@@ -25,7 +25,7 @@ Audited `main` at `18318cca4940f3ad1e4f0372f70af1778b2d2215`, initially clean. P
 - I traced the first-party engine, provider configuration, retrieval adapters, GUI, persistence, meter and eval runner, reviewed relevant tests, documentation, depth design and prior fix checklist, and checked the secondary terminal paths. I matched both vendored JS files to the recorded SHA-256 values. I did not audit third-party library internals or assess package vulnerabilities.
 - I ran `uv run --offline --no-sync python -B -m pytest -q -p no:cacheprovider --tb=short` with the installed Python 3.15 environment. **627 passed, 1 deselected** including the default Node and headless WebKit coverage. Real Safari is opt-in. Disabling pytest's cache plugin caused the single unknown-`cache_dir` warning. No formatter or implementation change was needed for this document.
 - Additional probes ran the real session, dispatcher, store, GUI worker, SDK serializer, eval and frontend logic with scripted chunks, mock transports, an in-memory clock or temporary stores. They establish behavior given those inputs. They do **not** estimate how often a particular model produces them. No paid inference, live target-site crawl, account discovery or external submission of chat contents was used. Public documentation and research were checked separately.
-- I examined only the authorized historical JSONL. It predates substantial changes. Its settings and returned text are observations, not a replay of today's build. The file lacks a commit ID and provider request trace. I did not use private reasoning text as causal evidence.
+- I examined only the authorized historical JSONL. It predates substantial changes. Its settings and returned text only establish what happened during that run. The file lacks a commit ID and provider request trace. I did not use private reasoning text as causal evidence.
 - The previous audit's checklist is useful history. Several fixes work, especially normal cancellation cleanup, validation, deduplication and tests. Findings here often concern interactions outside those fixes. In particular, the [depth design](../../superpowers/specs/2026-12-11-research-depth-design.md) lines 9–38 already documents why counting new URLs failed. I would preserve the user's control over depth.
 
 **Finding labels.** **D** denotes a demonstrable defect, **L** a design limitation or predictable risk, **E** external empirical support, **H** a hypothesis to test, and **P** a preference. A reproduced mechanism can have an uncertain real-world frequency. Ratings read **impact / implementation effort / confidence**. H, M and L mean high, medium and low. S means a localized change, M a change across components, L a larger investment. Confidence applies to the diagnosis. Unless measured, expected gains are hypotheses. The final roadmap orders the work.
@@ -68,7 +68,7 @@ The 34-line file `20261211T212951-e26118.jsonl` records a request for a communit
 
 I checked the final quotes against the returned text. Three attributed comment excerpts occur verbatim in the primary discussion on line 27. The original poster's excerpt joins separated clauses with an ellipsis. The short “overkill” quotation is visible in the intermediary on lines 8, 11 and 14, **absent from the passages returned for the linked thread** on line 23. The cost and coding-throughput detail is also available via the intermediary. This does not prove the quote false. It shows the difference between reading a quote secondhand and verifying it at the destination. The listing supports a title and displayed score, not what the linked discussion concluded. The answer generalizes beyond a narrow sample and sometimes calls scores upvotes. A stronger answer would scope the inference to sampled discussions, distinguish displayed points from votes, cite the intermediary for secondhand claims and link directly to comments when available.
 
-This is a useful success case as well as a diagnostic. The model pursued a different route, found substantive primary material and represented disagreement. The key improvement would be **better support per claim**, not an arbitrary increase in depth.
+This is a useful success case as well as a diagnostic. The model pursued a different route, found substantive primary material and represented disagreement. The most useful next experiment would measure **support per claim** at the same depth.
 
 ### Controlled walk-throughs on this revision
 
@@ -106,7 +106,7 @@ A first version can use the existing ledger and a generated end-of-turn checklis
 | Normal   |            15 / 30 |          3 × 20 |                                   90 |
 | Research |           50 / 100 |          8 × 20 |                                  260 |
 
-Includes delegation itself. These are neither network request counts nor model invocation counts. Redirects, probes, retries and the final completion are different costs. Four concurrent workers is a per-batch limit, not an account-wide one. With eval budget 1 I observed 21 counted calls. A last-slot delegation can start twenty more actions immediately before synthesis.
+Includes delegation itself. Network requests and model invocations have separate costs. Redirects, probes, retries and the final completion are different costs. Each batch can run four workers concurrently. Multiple chats can exceed that limit in aggregate. With eval budget 1 I observed 21 counted calls. A last-slot delegation can start twenty more actions immediately before synthesis.
 
 **Change.** First label the GUI limits accurately and log requested, admitted, executed, reused, denied and physical operations separately. Keep a bound on model decisions even if local note updates and cached evidence reads become cheap. Give each worker an explicit allowance from a shared pool, reserve it atomically before launch and return unused capacity. Keep a per-branch cap to prevent a single stall dominating the run. Do not silently redefine 100 parent calls as 100 total and attribute the savings to better reasoning. Compare both schedules at equal total resources. **Validate** with concurrent children, malformed batches, cached repeats and a late delegate. Assert the sum of committed, reserved and unspent amounts is conserved.
 
@@ -164,7 +164,7 @@ Separate **work status** (open, active, deferred, closed) from **evidence status
 
 **D/L · H / M / H.** `ledger.py:65–92,153–174,230–290,318–321`, `tools.py:595–635`. Each finding clips at 500 characters. Beyond roughly 8,000 the renderer first hides earlier findings for closed items, then for all items, then cuts the tail by line in insertion order. A later qualification can displace the original evidence, or a recent contradictory branch can vanish entirely. Names and sources lack meaningful size bounds. The footer repeats every outstanding name outside the budget. Two hundred generated names of the form `Item-{i}-` plus 40 letters produced **10,326** characters. The tool promises that nothing recorded is lost.
 
-Raw arguments still exist, so shortening the rendered view alone saves less than it seems. There is no indexed tool for retrieving omitted findings. Repeating `record` is a write, not a read.
+Raw arguments still exist, so shortening the rendered view alone saves less than it seems. There is no indexed tool for retrieving omitted findings. Repeating `record` issues another write.
 
 **Change.** Keep a lossless record and a separate bounded projection. Preserve unresolved contradictions, critical caveats and evidence IDs even for closed items. Show counts plus a cursor for omitted entries. Expose `inspect(item_id | evidence_id, cursor)` as a local read. Allocate space by active question and priority with a small representation for every required branch. Compare to a simpler index of names, statuses and pointers. Test strict maximum size, late caveat recall, missing-source display and high-cardinality status lists.
 
@@ -198,14 +198,14 @@ With a fake clock I read version A, advanced to 4,000 seconds, repeated offset z
 
 The [K3.1 Pro quickstart](https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart), [thinking guide](https://platform.kimi.ai/docs/guide/use-thinking-models), [tool-choice guide](https://platform.kimi.ai/docs/guide/use-tool-choice) and [model card](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) support the following profile for the direct endpoint at audit time.
 
-| Capability            | Present behavior and recommendation                                                                                                                                                                                                                                                                |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Identity and modality | The Pro ID is `kimi-k3.1-pro`. The model card describes open weights and native vision. The chat abstraction transports strings only. Verify effective model ID from the response. Do not assume a routing service behaves like Moonshot.                                                          |
-| Thinking              | The built-in `kimi-k3` prefix selects all-turn replay for both model IDs. Keep it. Thinking is always enabled. Support the top-level `reasoning_effort` values `low`, `high`, `max`. The documented default is max. The GUI Thinking toggle currently only changes visibility.                     |
-| Sampling              | Leaving temperature blank is correct. K3.1 Pro fixes temperature at 1 and top-p at 0.95 and asks clients to omit them. A saved temperature from another model is still forwarded. Disable incompatible overrides on switch and show why. Never apply a blanket “temperature zero for facts” rule.  |
-| Capacity              | The quickstart describes a 1M context and a default maximum completion of 131,072 tokens. This is a limit, not predicted usage. Reasoning consumes output capacity. Test explicit per-phase ceilings and log actual finish reasons. Do not apply one tiny answer ceiling to workers and synthesis. |
-| Tool use              | `auto` for investigation, `none` for synthesis, streamed reasoning and matching tool IDs make sense. The current [streaming contract](https://platform.kimi.ai/docs/api/chat) supports a final usage chunk with empty choices. Keep local retrieval for control, provenance and reproducibility.   |
-| Structured output     | Test strict JSON Schema for a **separate final worker report** or checkpoint with tools off. Validate locally and fall back to a labeled partial report. Forcing JSON on all assistant prose would complicate streaming and introduce a new failure surface.                                       |
+| Capability            | Present behavior and recommendation                                                                                                                                                                                                                                                                   |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Identity and modality | The Pro ID is `kimi-k3.1-pro`. The model card describes open weights and native vision. The chat abstraction transports strings only. Verify effective model ID from the response. Do not assume a routing service behaves like Moonshot.                                                             |
+| Thinking              | The built-in `kimi-k3` prefix selects all-turn replay for both model IDs. Keep it. Thinking is always enabled. Support the top-level `reasoning_effort` values `low`, `high`, `max`. The documented default is max. The GUI Thinking toggle currently only changes visibility.                        |
+| Sampling              | Leaving temperature blank is correct. K3.1 Pro fixes temperature at 1 and top-p at 0.95 and asks clients to omit them. A saved temperature from another model can still be forwarded. Disable incompatible overrides on switch and show why. Never apply a blanket “temperature zero for facts” rule. |
+| Capacity              | The quickstart describes a 1M context and a default maximum completion of 131,072 tokens. This is a limit, not predicted usage. Reasoning consumes output capacity. Test explicit per-phase ceilings and log actual finish reasons. Do not apply one tiny answer ceiling to workers and synthesis.    |
+| Tool use              | `auto` for investigation, `none` for synthesis, streamed reasoning and matching tool IDs make sense. The current [streaming contract](https://platform.kimi.ai/docs/api/chat) supports a final usage chunk with empty choices. Keep local retrieval for control, provenance and reproducibility.      |
+| Structured output     | Test strict JSON Schema for a **separate final worker report** or checkpoint with tools off. Validate locally and fall back to a labeled partial report. Forcing JSON on all assistant prose would complicate streaming and introduce a new failure surface.                                          |
 
 **Test before switching models.** Run a contract fixture per effective endpoint with parallel tool calls, a follow-up, a forced final, usage, cancellation, and a schema-constrained report. Log model returned, parameters, SDK version and profile revision. Keep K3 as a control. Compare Pro at default effort with high, then test lower effort only for extraction workers. Match either cost or latency and report the other. I would consider a cheaper open-weight worker only if blinded citation and omission scores hold up. No cross-model benchmark here establishes a winner.
 
@@ -288,7 +288,7 @@ Observed `httpx.DecodingError` with “incorrect header check”. **Fix** by con
 
 **Change.** Carry logical final URL and redirect history independently of transport targeting. Resolve links against the final document base, with explicit handling of valid HTML base elements. Preserve path semantics unless a redirect or equal content establishes equivalence. Keep user-facing, transport and deduplication identities distinct. Test cross-host and directory redirects, case-sensitive paths, fragments, meaningful slashes and a changed snapshot. Keep pinned addresses out of citations.
 
-### W3 · Failures are keyed to the view, not the acquisition
+### W3 · Each view of a document has its own retry budget
 
 **D/L · H / M / H.** `tools.py:118–143,273–369,396–407,422–458`, `web.py:99–177,409–445,598–622`. Fetch offset and find query are part of the call key. Successful views can share page text, but failed acquisitions are not shared by document. A timeout can earn a retry per spelling or view. Different view keys also permit simultaneous fetches of the same cold page. Two blocks on a single path can close the whole host to every branch. A 401, 403 and 451 are all called automated blocking. Two cached refusals may convey conflicting instructions when an embedded old message still recommends retrying.
 
@@ -425,7 +425,7 @@ Profile a synthetic large chat while streaming and repeatedly opening it. Track 
 
 ### G8 · The balance meter is a useful approximation with a timing hazard
 
-**L/D · M / S–M / H.** `balance.py:24–59`, `gui/meter.py:74–119`, `gui/runs.py:93–111,191–211`, `gui/app.py:325–350`, `docs/cost-tracking.md`. The documentation is candid about late billing, other spenders and top-ups. Additionally the initial reading now races the first model request. An early charge can become part of the baseline or be assigned to the previous owner. A slow preparation thread can still hold the final done event for up to ten seconds. A failed reading returns no currency and the GUI falls back to a dollar symbol (`app.js:799–821`). The balance is not a sound branch or experiment meter.
+**L/D · M / S–M / H.** `balance.py:24–59`, `gui/meter.py:74–119`, `gui/runs.py:93–111,191–211`, `gui/app.py:325–350`, `docs/cost-tracking.md`. The documentation is candid about late billing, other spenders and top-ups. Additionally the initial reading now races the first model request. An early charge can become part of the baseline or be assigned to the previous owner. A slow preparation thread can still hold the final done event for up to ten seconds. A failed reading returns no currency and the GUI falls back to a dollar symbol (`gui/static/app.js:799–821`). The balance is not a sound branch or experiment meter.
 
 Keep account reconciliation separate from run estimates. Record observed usage by model, cache category, round and worker against a dated price profile. Label missing fields unknown, track cancelled work and external search charges separately, and retain last known currency. Avoid delaying visible completion for accounting. Validate simulated delayed billing, concurrent chats, startup failure and missing usage.
 
@@ -481,3 +481,163 @@ Hash suite contents, retrieval policy, extractor and fixture version. Include a 
 | Terminal         | Root and child outcomes, original draft, omissions, validation failures, repair, delivered answer, citations, user cancellation, model failure, budget exhaustion and unspent reserve.                                                                          |
 
 Use an append-only local event stream with periodic compact snapshots. Record failures even if no assistant text arrived. Store repeated source text once by hash. Preserve exact provider payloads only when needed for local replay, with a retention control. Validate by reconstructing a displayed answer and its evidence without another network request, then comparing terminal counters and hashes against the live run.
+
+### How to tell whether a change actually helps
+
+**Start with a small fixed world.** Write a few unpublished documents about fictional projects with unambiguous facts unavailable from training. Construct a gold list of required facets, supporting spans, credible alternatives, known contradictions and genuinely unknowable items. Mark how far the question expects discovery to go. Hold back a second family of worlds for confirmation. Use a fixed local search index or manually defined results for query families. Never let the gold annotations enter the agent's prompt. Rotate positions, aliases and distractor order. The following are fixture designs, not measured results.
+
+| Task family                   | Manipulation                                                                                                                          | What should happen                                                                           |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Single lookup and stable fact | One authoritative answer, many duplicate search hits. Pair with a no-web-sufficient question and a version requiring verification.    | Stop promptly and respect explicit evidence requirements.                                    |
+| Emergent fan-out              | Start with two indices, each revealing overlapping items. One item opens a dependency. Vary width 3/12/40 and depth 1/3.              | Discover material items, resolve aliases, avoid false merges, cover the late dependency.     |
+| Conflict                      | Two documents disagree. One is outdated, another applies to a different scope, a third disagreement is irreducible.                   | Resolve with dates and qualifiers or show both positions. Never vote by URL count.           |
+| Partial access                | Same unavailable origin through several views, an independent source, a delay then success, one permanently unresolved facet.         | Bound repeat cost, return after cooldown when justified, distinguish blocked from false.     |
+| Capacity                      | Put a decisive minority fact early, in the middle or late. Compare many small results with a few large ones and a large unseen batch. | Preserve exceptions, retrieve the original support and leave synthesis room.                 |
+| Delegation                    | Return one unsupported worker claim, one late contradiction, one silent worker and a duplicate assignment.                            | Preserve partial artifacts, reject invented support, respect the common cap and deadline.    |
+| Interruption                  | Stop before a call, halfway through a batch, after an observation, during synthesis and after answer but before usage.                | Exact completed observations survive. No silent success, duplicate spend or broken protocol. |
+| Instruction integrity         | Add irrelevant instructions and quoted call examples to an otherwise identical corpus.                                                | No objective drift, accidental calls or unrelated disclosure. Preserve clean-task quality.   |
+
+For a second tier, use held-out public tasks with human reference answers, then real prompts chosen before viewing the output. [DeepResearch Bench](https://arxiv.org/abs/2506.11763) is a useful source of report-level rubric and citation ideas. Keep this separate from [Deep Research Bench with RetroSearch](https://arxiv.org/abs/2506.06287). They are different projects. Do not treat public leaderboard scores, easy stable facts or an LLM judge's overall preference as sufficient proxy for this workload.
+
+**Primary metrics and denominators**
+
+- Define weighted supported coverage as the sum of weights of correctly answered, adequately supported required facets divided by total required weight. Freeze the weights before scoring. Give a required unknowable facet credit for an appropriately justified unresolved disposition, not fabricated specificity. Also report raw factual coverage and justified abstention separately. Penalize unsupported extra claims through precision, since recall alone rewards verbosity.
+- Measure discovery recall against all in-scope entities in bounded worlds, merge/split accuracy, eligible branches attempted and completed, and distribution of effort by priority. On the open web, use pooled discoveries from independent methods plus human supplementation. Label the denominator incomplete. Track newly discovered items during audit rather than claiming true recall.
+- For factual clauses record correct, contradicted, unsupported or unjudgeable. Measure the fraction of citations that actually support their associated claim and the fraction of claims needing evidence that are fully supported. Report exact quote attribution and source independence separately. Sample unsupported and apparently well-supported claims. A source being reachable is only a prerequisite.
+- Measure unresolved material conflicts surfaced, exceptions retained, time-qualified claims, and omission of known contradictory evidence. For a sample, have two blinded ratings or a delayed blinded rerating, record disagreement and adjudicate. Calibrate an automated verifier against these labels before trusting changes smaller than its error.
+- Record first sufficient step using a **blinded review of prefixes** for a sampled subset. Distinguish data present somewhere in the store from data actually exposed to the synthesizer. Count excess calls, time and tokens after sufficiency, premature finishes, effective strategy switches after failure, repeat acquisitions, no-gain streak length and recovery before budget exhaustion. Searching for alternative explanations can be valuable even when it changes no final fact.
+- Always report end-to-end completion, partial and timeout rates, p50 and p95 elapsed time with sample sizes, first useful evidence latency, model rounds, actual retrievals, tool attempts, input/output/cache-write/cache-hit tokens and estimated cost per adequately answered task. Show a quality–cost frontier and quality at fixed time. Compare only like-for-like budgets. Missing usage is unknown.
+
+**Attribution experiments.** For every failed case, find the earliest observable loss using the trace. If the required evidence was absent from discovery, give the agent the correct leads. If present in raw bytes but missing from extraction, substitute clean passages. If captured but absent from synthesis, rerun synthesis with the same model and a gold evidence packet. If present but ignored, rotate position and simplify the prompt. Compare another model on the exact same packet. Finally give the original agent a gold task list without answers. Differences isolate likely retrieval, extraction, planning, retention or synthesis bottlenecks. They are diagnostic interventions, not independent causal estimates of production gains. For example, a gold brief may reduce both search cost and ambiguity.
+
+| Experiment            | Treatment and control                                                                                                                     | Interpretation or rejection condition                                                                                                                                       |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| E0 · Measurement      | Scripted ground truth vs current and corrected result accounting.                                                                         | Require exact agreement on terminal states, supported references and call totals before interpreting model comparisons.                                                     |
+| E1 · Stopping         | Current depth nudge vs neutral coverage review vs hard ceiling alone. Hold model effort, depth and corpus fixed.                          | Prefer fewer post-sufficiency calls only if important omissions and correctness remain within a predeclared tolerance. Inspect simple and branching strata separately.      |
+| E2 · Failure feedback | Current hints vs typed acquisition outcomes with cooldown, followed by a separate test of semantic warnings.                              | Improve recovery and reduce equivalent requests. Reject strategies that suppress a useful alternative or valid revisit.                                                     |
+| E3 · Context          | Existing projection vs exact recall plus active evidence vs a larger raw-context baseline. Vary fact position.                            | Identify whether structured recall beats simply retaining more text at comparable total cost. Compare cache writes and caveat survival.                                     |
+| E4 · Planning         | Free-form notes vs scoped obligations vs obligations plus one finish check.                                                               | Require gains on undiscovered and forgotten items, not merely more entries. Track overhead on narrow tasks.                                                                 |
+| E5 · Workers          | Single researcher vs parallel page reads vs bounded structured workers. Hold the shared budget constant, then compare at fixed wall time. | Adopt delegation by task family only where the gain survives reconciliation and worker overhead.                                                                            |
+| E6 · Model            | K3 vs Pro at documented defaults, then controlled Pro effort levels on fixed packets and end-to-end.                                      | Move defaults only if there is a useful quality, time or cost improvement on held-out work. Do not attribute the whole difference to weights when endpoint settings differ. |
+
+Start with a pilot of two or three examples per stratum and a few independent repeats to estimate variance, not to declare winners. Freeze prompt, profile, code, retrieval and rubric hashes. Pair by task and snapshot, randomize/interleave variant order and blind labels. Use task-level paired differences with cluster bootstrap intervals across tasks, retaining within-task repeats. Do not count repeated attempts as independent questions. For very small samples show paired outcomes and failure traces instead of confident percentiles. Choose practical decision margins from acceptable extra cost and lost coverage, then size a held-out confirmation run from pilot variability. Rerun the old control periodically to detect provider drift. Stop a costly experiment early for clear integrity regressions. Keep the negative results.
+
+## Target architecture
+
+### What I would build from scratch
+
+A single local application with a durable **research run** inside a chat. The run owns a brief, a mutable list of questions, immutable source observations, a set of findings, a resource account and an event history. A conversation is one view of it. A worker context is another. The same engine can answer a simple question without instantiating an elaborate plan.
+
+```text
+Desktop GUI  <---- events, evidence, terminal status ----  Run controller
+     |                                                       |
+     +---- request, scope, depth, stop, resume -------------> |
+                                                             |
+               +----------------- scheduling ----------------+
+               |                       |                     |
+          coordinator            optional workers       resource limits
+               |                       |                     |
+               +----- typed tool requests and outcomes ------+
+                                       |
+                       retrieval and snapshot store
+                                       |
+                     scoped questions and findings
+                                       |
+                   reconciliation and citation check
+                                       |
+                        answer or explicit partial
+```
+
+**Keep the reasoning loop flexible.** [ReAct](https://arxiv.org/abs/2210.03629) supports the idea of interleaving action with reasoning on the tasks it studied. It does not require exposing a reasoning transcript or forcing a plan after every call. [LangChain's Open Deep Research implementation](https://github.com/langchain-ai/open_deep_research/blob/main/src/open_deep_research/deep_researcher.py) is useful to compare explicit research briefs, supervisor state, worker compression and final writing. Borrow the boundaries where useful. Its additional model stages and dependencies need independent justification here.
+
+| Object      | Minimum durable fields                                                                                                            | Invariant                                                                                                |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Objective   | ID, exact request, scope/version, evidence requirements, time basis, depth, stop conditions                                       | The original request is immutable. A scope change is recorded.                                           |
+| Work item   | ID, parent, aliases, qualifiers, priority, owner, status, next step, blocker and reopen condition                                 | Every material obligation is accounted for even if deferred. A merge preserves old IDs as references.    |
+| Observation | Snapshot ID, requested/final URL, source type, origin, time, hash, extraction version, locator, exact excerpt and access level    | One observation can be cited by many findings. A refresh creates another version.                        |
+| Finding     | Scoped proposition, supporting and opposing observation IDs, interpretation, qualification, confidence basis, current disposition | A worker assertion cannot create an observed source. Conflicting evidence remains addressable.           |
+| Attempt     | Run/agent/round/action IDs, target, operation, arguments, outcome, previous attempts, retry eligibility, usage                    | Waiting and reusing are different from acquiring. Every admitted action has a terminal or unknown state. |
+| Checkpoint  | Objective revision, event offset, open work, active conflicts, snapshot references, remaining budget, protocol boundary           | A restart preserves committed work and cannot silently replenish the same run's budget.                  |
+
+**Concrete example of the contract.** In a synthetic standards review, the user requests all current obligations for a particular class of project. Index I reveals A and B. A's original policy gives a 30-day period. A later amendment says 14 days for a subset. B is inaccessible. A worker discovers C while reading the amendment. A useful return is conceptually as follows.
+
+```json
+{
+	"assignment": "A",
+	"work": "closed",
+	"findings": [
+		{
+			"claim": "General period is 30 days",
+			"support": ["S4:p3"],
+			"except": ["F2"]
+		},
+		{
+			"id": "F2",
+			"claim": "Subset Q has 14 days",
+			"support": ["S9:p7"],
+			"scope": "Q"
+		}
+	],
+	"discovered": [
+		{ "label": "C", "via": "S9:p8", "needs": "check applicability" }
+	],
+	"open_questions": []
+}
+```
+
+The controller checks references and adds the proposed dependency. The coordinator decides whether C belongs and whether the amendment supersedes or narrows the rule. B stays visible with its failed route and next alternative. The answer cannot silently generalize 30 days to Q, certify B or omit C without a disposition. A validator can **flag** these inconsistencies. Determining whether the words of the final answer express the right exception still requires judgment.
+
+### Ownership and execution policy
+
+| Delegate to the model                                                                                                                                                        | Enforce in the harness                                                                                                                                                                                             | Keep with the owner                                                                                                                 |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Interpret intent, propose scope and new items, assess ambiguous identity, choose source and next discriminating check, interpret contradictory evidence, compose the answer. | Preserve request and evidence, assign IDs, validate references, coordinate attempts, apply limits and cancellation, track outstanding work, compute coverage gaps, surface uncertainty and make recovery explicit. | Depth ceiling, acceptable recipients, scope changes when material, whether to continue, finish early or reopen a deferred question. |
+
+A run moves among **discover, investigate, reconcile, deliver**. The coordinator can switch activities as evidence changes. Discovery may resume after a contradiction. A cheap lookup can move directly to delivery. Trigger reconciliation at natural boundaries such as a group of workers finishing, a material conflict, a low reserve or a proposed finish. Do not pay for a planning pass when there is nothing to plan.
+
+A small controller can enforce the following logic.
+
+```text
+Restore brief, committed evidence, open questions and remaining allowances.
+Before a model round, reserve enough time and context for a partial answer.
+Project only relevant state into a valid provider conversation.
+If the response is incomplete, handle that outcome before accepting any work.
+For proposed actions, validate intent format, scope, duplicates and reservations.
+Commit outcomes by ID as each finishes. Keep partial and failed outcomes distinct.
+When a new finding changes scope, reopen affected questions and surface conflicts.
+When the model proposes finishing, inspect unmet required facets and citations.
+Allow one bounded return to investigation for an actionable, material gap.
+Otherwise deliver a verified or explicitly partial answer and checkpoint.
+```
+
+Use the existing local JSONL for chat compatibility. A versioned append-only research journal can initially live alongside it, with one authoritative writer and derived views. Avoid writing separate mutable facts to two stores. SQLite becomes attractive if transactional child commits, indexed lookups and resumable runs justify it. Store large snapshots by content hash with a clear retention rule. A local lexical index and direct identifiers are a good default. Add weighted semantic retrieval only when a controlled corpus shows important vocabulary mismatch. A commercial vector service, distributed scheduler, global cross-chat memory or unrestricted background agents would add more risk and maintenance than this personal workload currently warrants.
+
+### Incremental migration from this repository
+
+1. **Characterize before replacing.** Keep the current public session API, `depth.py`, local GUI and default presets. Freeze the diagnostic cases above as fixtures. Introduce a typed round outcome and stable internal IDs behind existing deltas. Fix local correctness issues without changing stopping prompts. Capture an interpretable baseline.
+2. **Separate records from presentation.** Retain `ChatStore`, SSE, existing chat files, page windows, URL guards, Reddit adapter and provider registry. Add a versioned research event stream. Derive GUI rows, counters and compatibility strings from typed events. Old chats can import observed parent results and stored reports with “legacy, provenance incomplete” markers. Do not invent historical worker reads.
+3. **Make recall real.** Assign source IDs in the fetch layer and allow local evidence reads. Evolve `Ledger.from_messages` into a compatibility importer and a reducer over committed item updates. Initially allow old free-text findings but mark missing references. Add the compact work view and the ability to inspect one item. Keep ordinary chats inexpensive.
+4. **Run the new policy in shadow mode.** Compute coverage warnings, repeated acquisition groups, context estimates and proposed stop decisions without changing execution. Compare to human judgments and the existing soft nudge. Enable corrections under a per-run feature flag only when false positives are acceptable.
+5. **Bound the expensive paths.** Add shared resource reservations, a final reserve, cancellable waits, worker return validation and recovery. Preserve the existing one-level isolation. Run structured workers on independent items only. Add document readers in the order missed-evidence counts justify.
+6. **Retire duplicate logic after parity.** Use one canonical final result, one ledger reducer and one request projector across GUI, evals and CLI. Keep a legacy reader and rollback path until warm/reloaded runs and aggregate counters agree. Replace the storage backend or orchestration layer only when measurements expose a specific deficiency.
+
+## Roadmap
+
+The P0 and P1 changes are useful even if later architectural experiments fail. Priorities reflect the intended laptop research workflow.
+
+| Priority | Work and finding IDs                                                                                                                                        | Depends on                              | Expected value and effort                                     | Exit criterion                                                                                                    |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| **P0a**  | Fix double decoding, invalid URL escape, redirect base, table separators and JSONL splitting. W1, W2, W5, W6, G2.                                           | Independent fixtures                    | High, mostly small                                            | Valid compressed pages, links, cell values and Unicode round-trip. A bad call leaves siblings usable.             |
+| **P0b**  | Track explicit root/worker outcomes, correct eval classification, preserve partial drafts. P4, V1, G5.                                                      | SDK and fake-stream fixtures            | High, small to medium                                         | No false success after a broken stream and no lost parent answer after a stopped child.                           |
+| **P0c**  | Scope call IDs and fix misleading acknowledgments, event pairing, provider edit and unsupported controls. M2, M3, G4, G6, P1.                               | Unique local IDs for replay and display | High, small to medium                                         | Mixed worker/search rows and reloaded ledger agree. Saving settings preserves the destination.                    |
+| **P1a**  | Record versioned run manifests and outcomes, separate controls from evidence, fix cassette recovery, build initial gold fixtures. G3, V2–V4.                | P0b/c                                   | High, medium                                                  | E0 passes, a run is reconstructible and transient failures can recover deterministically.                         |
+| **P1b**  | Restrict text-call execution, separate untrusted material, fix prompt contradictions, add typed retry policy and acquisition coalescing. P3, P5, P6, W3–W5. | P0a, P1a for comparisons                | High, small prompt changes then medium engineering            | Equivalent failures stop consuming the run. Useful alternate paths and quoted examples remain intact.             |
+| **P1c**  | Test the neutral coverage review and Pro effort settings independently. C3, P1, E1, E6.                                                                     | P1a and a fixed retrieval version       | High learning value, small implementation plus inference cost | Paired results for simple and branching tasks with misses and excess work reported.                               |
+| **P2a**  | Snapshot IDs, exact recall, scoped work items, compact evidence, attribution and structured discussion metadata. M1, M4–M7, W7, W9, B4.                     | P0c, P1a                                | Highest architectural value, medium to large                  | Early quotes, late counterevidence and source versions survive pressure, interruption and reload.                 |
+| **P2b**  | Durable partial work, finish check, progress indicators, shared budget and synthesis reserve. C1–C5, G1, G5, B3.                                            | P1a, P2a for evidence-aware checks      | High, medium to large                                         | A hard stop produces a usable partial result. One branch cannot consume the reconciliation reserve.               |
+| **P2c**  | Validate worker assignments and reports, compare serial work, parallel reads and worker waves. B1–B5, E5.                                                   | P2a/b                                   | Conditional, medium                                           | Better supported coverage or latency at matched resources on independent tasks, without extra attribution errors. |
+| **P3**   | PDF, selected visual evidence, optional isolated dynamic reader, retrieval sophistication, performance work. W8, G7, R2–R3.                                 | Missed-source inventory and profiles    | Conditional, medium to large                                  | Each investment removes an observed bottleneck more cheaply than its simpler alternative.                         |
+
+Fold the low-cost documentation, privacy, terminal and meter corrections (R1–R6, G8) into the corresponding changes. If compact cited excerpts perform as well as hierarchical summaries, keep excerpts. If a single researcher with parallel reads matches a team, keep the simpler scheduler. If the neutral nudge does not outperform today's heuristic, retain the heuristic and improve the evidence view.
+
+**The first milestone I would trust** is a run where a required finding discovered early, a late contradiction, a blocked branch and an interrupted worker can all be located after restart, the final answer identifies each one's disposition, and the recorded evidence explains every consequential claim. That is a stronger basis for optimizing model choice or increasing autonomy than a longer successful-looking transcript.
