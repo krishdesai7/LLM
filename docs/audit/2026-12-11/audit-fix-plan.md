@@ -67,17 +67,17 @@ Establish a green check baseline before touching application behavior.
 
 ## Phase 4: Web, Reddit & Catalog (`web.py`, `reddit.py`, `catalog.py`)
 
-- [ ] `web.py` **extraction, backend resilience & URL handling**
+- [x] `web.py` **extraction, backend resilience & URL handling**
     - Reject/describe non-text binary `Content-Type` responses (`application/pdf`, `image/*`, `application/octet-stream`).
     - Improve `html_to_text` to retain `<a href>` link targets and `<pre>` indentation.
     - Catch JSON decode errors and handle `null` result fields in search backends inside `live_search`.
     - Support DuckDuckGo `/l/?uddg=` / `//...` links and respect `count`.
     - Reject negative `offset` in `window()` and punctuation-only queries in `find_passages()`; reuse pooled `httpx.Client` where appropriate.
-- [ ] `reddit.py` **parsing & resilience**
+- [x] `reddit.py` **parsing & resilience**
     - Use `urljoin(_SITE, href)` in `_RedlibParser` so external links aren't prefixed with `https://www.reddit.com`.
     - Distinguish connection errors from request timeouts in `_try_redlib` so slow Reddit responses don't wait 20s twice.
     - Enforce non-empty output after `reddit.read` in `web.live_read`; make `_via_feed`'s wait interruptible on cancel; use `trust_env=False` for loopback Redlib checks; key `_launched` by base URL.
-- [ ] `catalog.py` **atomic caching**
+- [x] `catalog.py` **atomic caching**
     - Write cache via temp + `replace()` and cache empty `[]` results (or short negative TTL).
 
 ---

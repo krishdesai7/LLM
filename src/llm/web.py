@@ -10,6 +10,7 @@ one env var each, first ready backend wins, overridable with
 
 from __future__ import annotations
 
+import atexit
 import ipaddress
 import json
 import operator
@@ -18,15 +19,17 @@ import re
 import socket
 import threading
 import time
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any, Literal, Protocol, override
-from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Generator, Iterator, Mapping
 
 __all__ = [
     "FetchError",
@@ -310,6 +313,9 @@ def live_search(query: str, *, count: int = DEFAULT_RESULTS) -> list[Result]:
     except httpx.HTTPError as exc:
         msg = f"{backend.label} request failed: {exc}"
         raise WebError(msg) from exc
+    except ValueError as exc:
+        msg = f"{backend.label} returned invalid JSON: {exc}"
+        raise WebError(msg) from exc
 
 
 def fetch(url: str, *, max_chars: int | None = None) -> str:
@@ -338,13 +344,49 @@ def read(url: str) -> str:
     return live_read(url)
 
 
+def _is_text_type(mime: str) -> bool:
+    if not mime or mime.startswith("text/"):
+        return True
+    if mime.startswith(("image/", "audio/", "video/", "font/")):
+        return False
+    return mime in {
+        "application/json",
+        "application/xml",
+        "application/xhtml+xml",
+        "application/javascript",
+        "application/x-javascript",
+    } or mime.endswith(("+json", "+xml"))
+
+
+def _require_readable(url: str, text: str) -> str:
+    if not text:
+        raise FetchError("needs_js", url, detail="no readable text")
+    return text
+
+
+def _extract_response(url: str, response: httpx.Response) -> str:
+    content_type = response.headers.get("content-type", "")
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if not _is_text_type(mime):
+        raise FetchError("rejected", url, detail=f"binary content ({mime})")
+    body = response.text
+    is_html = "html" in mime
+    text = (html_to_text(body, base_url=url) if is_html else body).strip()
+    if is_html and len(text) < _CHALLENGE_MAX_CHARS:
+        if (checker := _bot_check(response)) is not None:
+            raise FetchError("blocked", url, detail=f"a bot check from {checker}")
+        if not text or _JS_ONLY.search(text):
+            raise FetchError("needs_js", url, detail="no readable text")
+    return _require_readable(url, text)
+
+
 def live_read(url: str) -> str:
     """:func:`read`, always from the network."""
     from . import reddit
 
     try:
         if reddit.handles(url):
-            return reddit.read(url)
+            return _require_readable(url, reddit.read(url).strip())
         response = get_guarded(url)
     except httpx.HTTPStatusError as exc:
         raise _status_error(url, exc.response) from exc
@@ -353,18 +395,7 @@ def live_read(url: str) -> str:
     except httpx.TransportError as exc:
         detail = str(exc) or type(exc).__name__
         raise FetchError("unreachable", url, detail=detail) from exc
-    content_type = response.headers.get("content-type", "")
-    body = response.text
-    is_html = "html" in content_type.lower()
-    text = (html_to_text(body) if is_html else body).strip()
-    if is_html and len(text) < _CHALLENGE_MAX_CHARS:
-        if (checker := _bot_check(response)) is not None:
-            raise FetchError("blocked", url, detail=f"a bot check from {checker}")
-        if not text or _JS_ONLY.search(text):
-            raise FetchError("needs_js", url, detail="no readable text")
-    if not text:
-        raise FetchError("needs_js", url, detail="no readable text")
-    return text
+    return _extract_response(url, response)
 
 
 # -- a page a part at a time ----------------------------------------------------
@@ -421,8 +452,11 @@ def window(text: str, offset: int, size: int) -> str:
     lines are not cut in two. Raises :class:`WebError` for an offset past
     the end.
     """
+    if offset < 0:
+        msg = f"offset must be non-negative, got {offset}"
+        raise WebError(msg)
     total = len(text)
-    start = max(0, offset)
+    start = offset
     if start and start >= total:
         msg = f"offset {offset} is past the end of the page ({total:,} characters)"
         raise WebError(msg)
@@ -476,11 +510,11 @@ def find_passages(text: str, query: str, *, limit: int = 8) -> str:
     on from with ``fetch_url``.
     """
     phrase = " ".join(query.casefold().split())
-    words = [w for w in re.findall(r"\w[\w'-]*", phrase) if w not in _STOPWORDS]
-    words = list(dict.fromkeys(words or phrase.split()))
-    if not words:
+    tokens = re.findall(r"\w[\w'-]*", phrase)
+    if not tokens:
         msg = "find_in_page needs some words to look for"
         raise WebError(msg)
+    words = list(dict.fromkeys([w for w in tokens if w not in _STOPWORDS] or tokens))
     scored: list[tuple[int, int, str]] = []
     position = 0
     for line in text.splitlines(keepends=True):
@@ -741,29 +775,86 @@ def _read_bounded(response: httpx.Response) -> bytes:
 # a perfectly legitimate target.
 
 
+_REAL_HTTPX_CLIENT = httpx.Client
+_CLIENT_POOL: weakref.WeakSet[httpx.Client] = weakref.WeakSet()
+_THREAD_CLIENTS = threading.local()
+
+
+@atexit.register
+def _close_pooled_clients() -> None:
+    for client in list(_CLIENT_POOL):
+        client.close()
+    _CLIENT_POOL.clear()
+
+
+@contextmanager
+def _search_client(*, follow_redirects: bool = False) -> Generator[httpx.Client]:
+    if httpx.Client is not _REAL_HTTPX_CLIENT:
+        with httpx.Client(timeout=TIMEOUT, follow_redirects=follow_redirects) as client:
+            yield client
+        return
+    cache: dict[bool, httpx.Client] | None = getattr(_THREAD_CLIENTS, "clients", None)
+    if cache is None:
+        cache = {}
+        _THREAD_CLIENTS.clients = cache
+    client = cache.get(follow_redirects)
+    if client is None or client.is_closed:
+        client = _REAL_HTTPX_CLIENT(
+            timeout=TIMEOUT,
+            follow_redirects=follow_redirects,
+            headers={"User-Agent": USER_AGENT},
+        )
+        cache[follow_redirects] = client
+        _CLIENT_POOL.add(client)
+    client.cookies.clear()
+    yield client
+
+
+def _json_object(response: httpx.Response) -> dict[str, Any]:
+    data = response.json()
+    if not isinstance(data, dict):
+        msg = f"expected a JSON object, got {type(data).__name__}"
+        # ruff: ignore[type-check-without-type-error] - live_search turns ValueError into WebError
+        raise ValueError(msg)
+    return data
+
+
 def _post_json(
     url: str, payload: Mapping[str, Any], headers: Mapping[str, str]
 ) -> dict[str, Any]:
-    with httpx.Client(timeout=TIMEOUT) as client:
+    with _search_client() as client:
         response = client.post(
             url, json=dict(payload), headers={"User-Agent": USER_AGENT, **headers}
         )
         response.raise_for_status()
-        return response.json()
+        return _json_object(response)
 
 
 def _get_json(
     url: str, params: Mapping[str, Any], headers: Mapping[str, str]
 ) -> dict[str, Any]:
-    with httpx.Client(timeout=TIMEOUT) as client:
+    with _search_client() as client:
         response = client.get(
             url, params=dict(params), headers={"User-Agent": USER_AGENT, **headers}
         )
         response.raise_for_status()
-        return response.json()
+        return _json_object(response)
 
 
 # -- backends ---------------------------------------------------------------
+
+
+def _dict_items(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _text_field(item: Mapping[str, Any], key: str) -> str:
+    value = item.get(key)
+    if isinstance(value, str):
+        return value
+    return str(value) if isinstance(value, (int, float)) else ""
 
 
 def _brave(backend: SearchBackend, query: str, count: int) -> list[Result]:
@@ -775,14 +866,15 @@ def _brave(backend: SearchBackend, query: str, count: int) -> list[Result]:
             "X-Subscription-Token": backend.credential() or "",
         },
     )
-    results = data.get("web", {}).get("results", [])
+    web_section = data.get("web")
+    raw = web_section.get("results") if isinstance(web_section, dict) else None
     return [
         Result(
-            title=item.get("title", ""),
-            url=item.get("url", ""),
-            snippet=_clean(item.get("description", "")),
+            title=_text_field(item, "title"),
+            url=_text_field(item, "url"),
+            snippet=_clean(_text_field(item, "description")),
         )
-        for item in results
+        for item in _dict_items(raw)
     ]
 
 
@@ -794,11 +886,11 @@ def _tavily(backend: SearchBackend, query: str, count: int) -> list[Result]:
     )
     return [
         Result(
-            title=item.get("title", ""),
-            url=item.get("url", ""),
-            snippet=_clean(item.get("content", "")),
+            title=_text_field(item, "title"),
+            url=_text_field(item, "url"),
+            snippet=_clean(_text_field(item, "content")),
         )
-        for item in data.get("results", [])
+        for item in _dict_items(data.get("results"))
     ]
 
 
@@ -808,14 +900,13 @@ def _exa(backend: SearchBackend, query: str, count: int) -> list[Result]:
         {"query": query, "numResults": count, "contents": {"text": True}},
         {"x-api-key": backend.credential() or ""},
     )
-    return [
-        Result(
-            title=item.get("title") or item.get("url", ""),
-            url=item.get("url", ""),
-            snippet=_clean(item.get("text", ""))[:300],
-        )
-        for item in data.get("results", [])
-    ]
+    results: list[Result] = []
+    for item in _dict_items(data.get("results")):
+        url = _text_field(item, "url")
+        title = _text_field(item, "title") or url
+        snippet = _clean(_text_field(item, "text"))[:300]
+        results.append(Result(title=title, url=url, snippet=snippet))
+    return results
 
 
 def _searxng(backend: SearchBackend, query: str, count: int) -> list[Result]:
@@ -825,17 +916,17 @@ def _searxng(backend: SearchBackend, query: str, count: int) -> list[Result]:
     )
     return [
         Result(
-            title=item.get("title", ""),
-            url=item.get("url", ""),
-            snippet=_clean(item.get("content", "")),
+            title=_text_field(item, "title"),
+            url=_text_field(item, "url"),
+            snippet=_clean(_text_field(item, "content")),
         )
-        for item in data.get("results", [])
+        for item in _dict_items(data.get("results"))
     ]
 
 
-def _duckduckgo(_backend: SearchBackend, query: str, _count: int) -> list[Result]:
+def _duckduckgo(_backend: SearchBackend, query: str, count: int) -> list[Result]:
     """Scrape the keyless HTML endpoint. Unofficial, so it may break."""
-    with httpx.Client(timeout=TIMEOUT, follow_redirects=True) as client:
+    with _search_client(follow_redirects=True) as client:
         response = client.post(
             "https://lite.duckduckgo.com/lite/",
             data={"q": query},
@@ -844,7 +935,23 @@ def _duckduckgo(_backend: SearchBackend, query: str, _count: int) -> list[Result
         response.raise_for_status()
     parser = _DuckDuckGoParser()
     parser.feed(response.text)
-    return parser.results()
+    return parser.results()[:count]
+
+
+def _ddg_url(href: str) -> str:
+    cleaned = href.strip()
+    if cleaned.startswith("//"):
+        cleaned = f"https:{cleaned}"
+    elif cleaned.startswith("/l/"):
+        cleaned = urljoin("https://lite.duckduckgo.com", cleaned)
+    parsed = urlparse(cleaned)
+    if (parsed.hostname or "").lower().endswith(
+        "duckduckgo.com"
+    ) and parsed.path.startswith("/l/"):
+        target = parse_qs(parsed.query).get("uddg", [""])[0]
+        if target:
+            return target
+    return cleaned
 
 
 _RUNNERS: Mapping[str, Any] = {
@@ -868,33 +975,111 @@ _BREAK_TAGS = frozenset({
 class _TextExtractor(HTMLParser):
     """Turn HTML into readable text without pulling in a parser dependency."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, base_url: str | None = None) -> None:
         super().__init__(convert_charrefs=True)
+        self._base_url = base_url
+        self._segments: list[str] = []
         self._parts: list[str] = []
+        self._pre_parts: list[str] = []
         self._skip_depth = 0
+        self._pre_depth = 0
+        self._link_href: str | None = None
+        self._link_text: list[str] = []
+
+    def _flush_normal(self) -> None:
+        if self._parts:
+            if text := _collapse("".join(self._parts)):
+                self._segments.append(text)
+            self._parts.clear()
+
+    def _flush_pre(self) -> None:
+        if self._pre_parts:
+            raw = "".join(self._pre_parts).strip("\r\n")
+            lines = [line.rstrip() for line in raw.splitlines()]
+            if any(lines):
+                self._segments.append("\n".join(lines))
+            self._pre_parts.clear()
 
     @override
-    def handle_starttag(self, tag: str, attrs: object) -> None:
-        del attrs
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _SKIP_TAGS:
             self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if tag == "pre":
+            self._flush_normal()
+            self._pre_depth += 1
+            return
+        if tag == "a":
+            href = dict(attrs).get("href") or ""
+            self._link_href = _link_target(href, self._base_url)
+            self._link_text = []
         elif tag in _BREAK_TAGS:
-            self._parts.append("\n")
+            target = self._pre_parts if self._pre_depth else self._parts
+            target.append("\n")
 
     @override
     def handle_endtag(self, tag: str) -> None:
-        if tag in _SKIP_TAGS and self._skip_depth:
-            self._skip_depth -= 1
+        if tag in _SKIP_TAGS:
+            if self._skip_depth:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth:
+            return
+        if tag == "pre":
+            self._end_pre()
+            return
+        if tag == "a":
+            self._end_link()
         elif tag in _BREAK_TAGS:
-            self._parts.append("\n")
+            target = self._pre_parts if self._pre_depth else self._parts
+            target.append("\n")
+
+    def _end_pre(self) -> None:
+        if self._pre_depth == 1:
+            self._flush_pre()
+        if self._pre_depth:
+            self._pre_depth -= 1
+
+    def _end_link(self) -> None:
+        if self._link_href:
+            label = " ".join("".join(self._link_text).split())
+            if label and self._link_href not in label:
+                dest = self._pre_parts if self._pre_depth else self._parts
+                dest.append(f" ({self._link_href})")
+        self._link_href = None
+        self._link_text = []
 
     @override
     def handle_data(self, data: str) -> None:
-        if not self._skip_depth and data.strip():
+        if self._skip_depth:
+            return
+        if self._link_href:
+            self._link_text.append(data)
+        if self._pre_depth:
+            self._pre_parts.append(data)
+        elif data.strip():
             self._parts.append(data)
 
     def text(self) -> str:
-        return _collapse("".join(self._parts))
+        self._flush_normal()
+        self._flush_pre()
+        return "\n".join(self._segments)
+
+
+def _link_target(href: str, base_url: str | None) -> str | None:
+    cleaned = href.strip()
+    if not cleaned or cleaned.startswith("#"):
+        return None
+    if cleaned.lower().startswith(("javascript:", "data:", "vbscript:")):
+        return None
+    if base_url:
+        resolved = urljoin(base_url, cleaned)
+        return resolved if resolved.startswith(("http://", "https://")) else None
+    if cleaned.startswith("//"):
+        return f"https:{cleaned}"
+    return cleaned if cleaned.startswith(("http://", "https://")) else None
 
 
 class _DuckDuckGoParser(HTMLParser):
@@ -935,17 +1120,20 @@ class _DuckDuckGoParser(HTMLParser):
             self._snippets[-1] += data
 
     def results(self) -> list[Result]:
-        return [
-            Result(title=_clean(title), url=url, snippet=_clean(snippet))
-            for (title, url), snippet in zip(
-                self._links, _padded(self._snippets, len(self._links)), strict=False
-            )
-            if url.startswith("http")
-        ]
+        out: list[Result] = []
+        for (title, raw_url), snippet in zip(
+            self._links, _padded(self._snippets, len(self._links)), strict=False
+        ):
+            url = _ddg_url(raw_url)
+            if url.startswith(("http://", "https://")):
+                out.append(
+                    Result(title=_clean(title), url=url, snippet=_clean(snippet))
+                )
+        return out
 
 
-def html_to_text(html: str) -> str:
-    parser = _TextExtractor()
+def html_to_text(html: str, *, base_url: str | None = None) -> str:
+    parser = _TextExtractor(base_url=base_url)
     parser.feed(html)
     return parser.text()
 

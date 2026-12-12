@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from openai import OpenAIError
 
+from .. import reddit
 from ..chat import Message
 from ..registry import LLMError
 
@@ -125,7 +126,10 @@ class ChatRun:
         persisted = len(session.messages) + 1  # the user message, saved below
         try:
             self.store.append_message(self.chat_id, Message("user", self.prompt))
-            with closing(session.stream(self.prompt)) as stream:
+            with (
+                reddit.cancel_on(self._cancel),
+                closing(session.stream(self.prompt)) as stream,
+            ):
                 for delta in stream:
                     self._emit({"type": delta.kind, "text": delta.text})
                     if delta.kind not in ("text", "reasoning"):

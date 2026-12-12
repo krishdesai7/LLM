@@ -122,7 +122,7 @@ def _no_instance(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(reddit, "_sleep", lambda _seconds: None)
     # no test may start a real Redlib
     monkeypatch.setattr(reddit.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(reddit, "_launched", [])
+    monkeypatch.setattr(reddit, "_launched", {})
 
 
 class _FakeRedlib:
@@ -546,3 +546,95 @@ def test_a_non_feed_reply_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     _serve(monkeypatch, lambda _r: httpx.Response(200, html="<html>login</html>"))
     with pytest.raises(web.WebError, match="feed"):
         web.fetch("https://www.reddit.com/r/FoodNYC/comments/1kjzwrv/")
+
+
+def test_redlib_external_link_post_is_not_prefixed_with_reddit_site() -> None:
+    html = """
+    <div class="post">
+      <h2 class="post_title">
+        <a href="https://ny.eater.com/2025/via-carota">Via Carota Review</a>
+      </h2>
+      <div class="post_score" title="42">42</div>
+    </div>
+    """
+    rendered = reddit.render_redlib(html)
+    assert "https://ny.eater.com/2025/via-carota" in rendered
+    assert "https://www.reddit.comhttps://" not in rendered
+
+
+def test_redlib_read_timeout_falls_back_once_without_second_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(reddit.REDDIT_URL_VAR, "http://127.0.0.1:8089")
+    redlib_hits = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal redlib_hits
+        if request.url.host == "127.0.0.1":
+            redlib_hits += 1
+            raise httpx.ReadTimeout("slow reddit", request=request)
+        return httpx.Response(200, text=FEED_XML)
+
+    _serve(monkeypatch, handler)
+    text = reddit.read(THREAD_URL)
+    assert redlib_hits == 1
+    assert "Via Carota" in text
+
+
+def test_loopback_redlib_disables_proxy_trust_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(web, "_assert_public", lambda _url: None)
+    seen_trust_env: list[bool] = []
+    real_client = httpx.Client
+
+    def fake_client(**kwargs: Any) -> Client:
+        seen_trust_env.append(kwargs.get("trust_env", True))
+        kwargs["transport"] = httpx.MockTransport(
+            lambda _r: httpx.Response(200, html=THREAD_HTML)
+        )
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+    assert reddit._answering("http://127.0.0.1:8089", timeout=1.0)
+    assert reddit._via_redlib("http://localhost:8089", "/r/FoodNYC")
+    assert reddit._answering("https://redlib.example.com", timeout=1.0)
+    assert seen_trust_env == [False, False, True]
+
+
+def test_launched_redlib_is_tracked_per_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redlib = _FakeRedlib(monkeypatch)
+    answering: set[str] = set()
+
+    def fake_popen(command: list[str], **kwargs: Any) -> Any:
+        proc = _FakeRedlib._popen(redlib, command, **kwargs)
+        port = command[-1]
+        answering.add(f"http://127.0.0.1:{port}")
+        return proc
+
+    monkeypatch.setattr(reddit.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(reddit, "_answering", lambda base, **_k: base in answering)
+    _serve(monkeypatch, lambda _r: httpx.Response(200, html=THREAD_HTML))
+    assert reddit._start_redlib("http://127.0.0.1:8089") is None
+    assert reddit._start_redlib("http://127.0.0.1:8090") is None
+    # A dead/unresponsive instance on 8089 blocks 8089, not 8090.
+    answering.discard("http://127.0.0.1:8089")
+    assert reddit._start_redlib("http://127.0.0.1:8089") is not None
+    assert reddit._start_redlib("http://127.0.0.1:8090") is None
+    assert [cmd[-1] for cmd, _ in redlib.launches] == ["8089", "8090"]
+
+
+def test_feed_rate_limit_wait_stops_immediately_when_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    _serve(
+        monkeypatch, lambda _r: httpx.Response(429, headers={"x-ratelimit-reset": "60"})
+    )
+    stop = threading.Event()
+    stop.set()
+    with reddit.cancel_on(stop), pytest.raises(web.WebError, match="cancelled"):
+        reddit.read(THREAD_URL)

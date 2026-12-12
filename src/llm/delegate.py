@@ -24,7 +24,7 @@ from contextlib import closing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
-from . import ledger, repair
+from . import ledger, reddit, repair
 from .tools import Tool
 
 if TYPE_CHECKING:
@@ -213,7 +213,7 @@ def _work(
     call, task, item, label = job
     child = spawn(parent)
     try:
-        with closing(child.stream(task)) as stream:
+        with reddit.cancel_on(stop), closing(child.stream(task)) as stream:
             for delta in stream:
                 if stop.is_set():
                     return

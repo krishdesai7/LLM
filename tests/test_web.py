@@ -622,3 +622,145 @@ def test_long_lines_are_cut_to_the_match() -> None:
     assert "vegetarian lasagna" in found
     offset = int(found.split("\n@", 1)[1].split(":", 1)[0])
     assert 4_000 < offset <= 5_001
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    ["application/pdf", "image/png", "application/octet-stream", "image/svg+xml"],
+)
+def test_binary_content_types_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, content_type: str
+) -> None:
+    _serve(
+        monkeypatch,
+        lambda _r: httpx.Response(
+            200, content=b"%PDF-1.4\x00\xff", headers={"content-type": content_type}
+        ),
+    )
+    with pytest.raises(web.FetchError) as caught:
+        web.live_read("https://example.com/file")
+    assert caught.value.kind == "rejected"
+    assert not caught.value.retryable
+    assert content_type in str(caught.value)
+
+
+def test_reddit_empty_output_after_read_raises_needs_js(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm import reddit
+
+    monkeypatch.setattr(reddit, "read", lambda _url: "   \n ")
+    with pytest.raises(web.FetchError) as caught:
+        web.live_read("https://www.reddit.com/r/python/comments/abc/")
+    assert caught.value.kind == "needs_js"
+
+
+def test_html_to_text_keeps_links_and_pre_indentation() -> None:
+    sample = (
+        '<p>See <a href="https://menu.example/dinner">the menu</a>, '
+        '<a href="/local">local</a>, '
+        '<a href="#top">top</a>, '
+        '<a href="javascript:void(0)">js</a>, '
+        '<a href="https://same.example">https://same.example</a>.</p>'
+        "<pre>\n  if True:\n      return 42\n</pre>"
+    )
+    rendered = web.html_to_text(sample, base_url="https://site.example/page")
+    assert "the menu (https://menu.example/dinner)" in rendered
+    assert "local (https://site.example/local)" in rendered
+    assert "#top" not in rendered
+    assert "javascript:" not in rendered
+    assert "https://same.example (https://same.example)" not in rendered
+    assert "\n  if True:\n      return 42" in rendered
+
+
+@pytest.mark.parametrize(
+    ("backend_env", "body"),
+    [
+        (("BRAVE_SEARCH_API_KEY", "b"), "<html>502</html>"),
+        (("TAVILY_API_KEY", "t"), '["not-an-object"]'),
+    ],
+)
+def test_search_invalid_json_becomes_web_error(
+    monkeypatch: pytest.MonkeyPatch, backend_env: tuple[str, str], body: str
+) -> None:
+    monkeypatch.setenv(*backend_env)
+    _serve(monkeypatch, lambda _r: httpx.Response(200, text=body))
+    with pytest.raises(web.WebError, match="invalid JSON"):
+        web.live_search("pasta")
+
+
+def test_search_backends_tolerate_null_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "b")
+    _serve(
+        monkeypatch,
+        lambda _r: httpx.Response(
+            200,
+            json={
+                "web": {
+                    "results": [
+                        {"title": None, "url": "https://a.example", "description": None}
+                    ]
+                }
+            },
+        ),
+    )
+    assert web.live_search("pasta") == [
+        web.Result(title="", url="https://a.example", snippet="")
+    ]
+
+    monkeypatch.setenv("TAVILY_API_KEY", "t")
+    monkeypatch.setenv("LLM_SEARCH_BACKEND", "tavily")
+    _serve(monkeypatch, lambda _r: httpx.Response(200, json={"results": None}))
+    assert web.live_search("pasta") == []
+
+
+def test_duckduckgo_resolves_uddg_and_protocol_relative_urls_and_respects_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = """
+    <table>
+      <tr><td><a class="result-link"
+        href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.example%2Fp%3Fx%3D1&rut=1">A</a>
+      </td></tr>
+      <tr><td class="result-snippet">First</td></tr>
+      <tr><td><a class="result-link"
+        href="/l/?uddg=https%3A%2F%2Fb.example%2Fq">B</a>
+      </td></tr>
+      <tr><td class="result-snippet">Second</td></tr>
+      <tr><td><a class="result-link" href="//c.example/path">C</a></td></tr>
+      <tr><td class="result-snippet">Third</td></tr>
+    </table>
+    """
+    _serve(monkeypatch, lambda _r: httpx.Response(200, html=page))
+    limited = web._duckduckgo(web.BACKENDS[-1], "q", 2)
+    assert [r.url for r in limited] == [
+        "https://a.example/p?x=1",
+        "https://b.example/q",
+    ]
+    all_three = web._duckduckgo(web.BACKENDS[-1], "q", 5)
+    assert [r.url for r in all_three] == [
+        "https://a.example/p?x=1",
+        "https://b.example/q",
+        "https://c.example/path",
+    ]
+
+
+def test_window_rejects_negative_offset() -> None:
+    with pytest.raises(web.WebError, match="non-negative"):
+        web.window("hello", -1, 10)
+
+
+@pytest.mark.parametrize("query", ["", "   ", "???", "--- ..."])
+def test_find_passages_rejects_empty_or_punctuation_queries(query: str) -> None:
+    with pytest.raises(web.WebError, match="words"):
+        web.find_passages("hello --- world ???", query)
+
+
+def test_search_client_pools_default_httpx_clients() -> None:
+    with web._search_client() as first:
+        pass
+    with web._search_client() as second:
+        assert second is first
+    web._close_pooled_clients()

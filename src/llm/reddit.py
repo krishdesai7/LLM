@@ -14,6 +14,7 @@ Scripted requests to reddit.com get a JavaScript challenge, a login wall or a
 from __future__ import annotations
 
 import atexit
+import contextvars
 import os
 import re
 import shutil
@@ -27,19 +28,24 @@ import time
 # ruff: ignore[suspicious-xml-etree-import] - ElementTree never resolves external
 # entities and expat (>= 2.4.1) caps entity expansion; input is Reddit's feed
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import Literal, override
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Literal, override
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from . import web
 
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
 __all__ = [
     "GIVE_UP",
     "REDDIT_URL_VAR",
     "RedlibStatus",
+    "cancel_on",
     "check",
     "fetch",
     "handles",
@@ -59,9 +65,24 @@ _SITE = "https://www.reddit.com"
 #: Loopback host names, and the address Redlib should bind for each. Redlib
 #: joins address and port as ``address:port``, so IPv6 needs its brackets.
 _LOCAL_HOSTS = {"127.0.0.1": "127.0.0.1", "localhost": "127.0.0.1", "::1": "[::1]"}
-#: The Redlib this session started, if any; stopped when the session exits.
-_launched: list[subprocess.Popen[bytes]] = []
+#: The Redlib instances this session started, keyed by base URL.
+_launched: dict[str, subprocess.Popen[bytes]] = {}
 _start_lock = threading.Lock()
+_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "llm_reddit_cancel", default=None
+)
+
+
+@contextmanager
+def cancel_on(event: threading.Event) -> Generator[None]:
+    """Abort any Reddit rate-limit wait early if ``event`` is set."""
+    token = _CANCEL_EVENT.set(event)
+    try:
+        yield
+    finally:
+        _CANCEL_EVENT.reset(token)
+
+
 #: A page Redlib can always load while Reddit is answering it, to tell "this
 #: link is bad" from "Redlib can't reach Reddit at all".
 _PROBE_PATH = "/r/popular"
@@ -137,21 +158,28 @@ def read(url: str) -> str:
     base = instance_url()
     if base is None:
         return _via_feed(path)
-    text = _try_redlib(base, path)
+    text, problem = _redlib_read(base, path)
     if text is not None:
         return text
-    problem = _start_redlib(base)
-    if problem is None:
-        text = _try_redlib(base, path)
-        if text is not None:
-            return text
-        problem = "it started, then stopped answering"
     unreachable = f"Redlib at {base} is unreachable ({problem})"
     notice = (
         f"({unreachable}, so this came from Reddit's feed, which carries only "
         "some of the comments.)\n\n"
     )
     return notice + _via_feed(path, redlib_problem=unreachable)
+
+
+def _redlib_read(base: str, path: str) -> tuple[str | None, str | None]:
+    text, problem = _try_redlib(base, path)
+    if text is not None or problem is not None:
+        return text, problem
+    started_problem = _start_redlib(base)
+    if started_problem is not None:
+        return None, started_problem
+    text, retry_problem = _try_redlib(base, path)
+    if text is not None:
+        return text, None
+    return None, retry_problem or "it started, then stopped answering"
 
 
 def _path_of(url: str) -> str:
@@ -169,17 +197,31 @@ def _path_of(url: str) -> str:
 # search backends it skips the public-address guard.
 
 
-def _try_redlib(base: str, path: str) -> str | None:
-    """The page from Redlib, or None if nothing is listening at ``base``."""
+def _is_loopback(base: str) -> bool:
+    return (urlparse(base).hostname or "") in _LOCAL_HOSTS
+
+
+def _try_redlib(base: str, path: str) -> tuple[str | None, str | None]:
+    """The page from Redlib, or ``(None, problem)``.
+
+    ``problem`` is ``None`` when nothing is listening yet so the caller can try
+    starting a local instance; timeouts and post-connect failures return a
+    reason immediately so we do not wait a full timeout twice.
+    """
     try:
-        return _via_redlib(base, path)
-    except httpx.TransportError:
-        return None
+        return _via_redlib(base, path), None
+    except httpx.ConnectError, httpx.ConnectTimeout:
+        return None, None
+    except httpx.TimeoutException:
+        return None, f"timed out after {web.TIMEOUT:g}s"
+    except httpx.TransportError as exc:
+        return None, str(exc) or type(exc).__name__
 
 
 def _answering(base: str, *, timeout: float) -> bool:
     try:
-        httpx.get(base, timeout=timeout)
+        with httpx.Client(timeout=timeout, trust_env=not _is_loopback(base)) as client:
+            client.get(base)
     except httpx.TransportError:
         return False
     return True
@@ -213,7 +255,8 @@ def _start_locked(base: str) -> str | None:
     command = _launch_command(base)
     if command is None:
         return _not_startable(base)
-    if any(proc.poll() is None for proc in _launched):
+    previous = _launched.get(base)
+    if previous is not None and previous.poll() is None:
         return "the Redlib this session started is running but not answering"
     # A file, not a pipe: nothing drains a pipe once Redlib is up, and a full
     # one would stall it. Only read if it dies, to say why.
@@ -228,7 +271,7 @@ def _start_locked(base: str) -> str | None:
             # its own process group, so ctrl-c in the chat doesn't reach it
             start_new_session=True,
         )
-        _launched.append(proc)
+        _launched[base] = proc
         atexit.register(_stop, proc)
         deadline = time.monotonic() + REDLIB_START_WAIT
         while proc.poll() is None and time.monotonic() < deadline:
@@ -273,11 +316,14 @@ def _via_redlib(base: str, path: str) -> str:
         timeout=web.TIMEOUT,
         follow_redirects=True,
         headers={"User-Agent": web.USER_AGENT},
+        trust_env=not _is_loopback(base),
     ) as client:
         response = client.get(f"{base}{path}")
         if response.is_error:
             raise web.WebError(_redlib_failure(client, base, path, response))
-    return render_redlib(response.text) or web.html_to_text(response.text)
+    return render_redlib(response.text) or web.html_to_text(
+        response.text, base_url=_SITE
+    )
 
 
 def _redlib_failure(
@@ -399,17 +445,28 @@ class _RedlibParser(HTMLParser):
         if tag in _SKIP_TAGS or classes & {"popup", "post_flair"}:
             self._push(tag, field="skip")
             return
+        self._apply_meta(owner, classes, tag, values)
+        if self._field() == "body":
+            self._break(owner, tag)
+        text_field = next((f for c, f in _TEXT_FIELDS.items() if c in classes), None)
+        self._push(tag, field=text_field)
+
+    def _apply_meta(
+        self,
+        owner: _Post | _Comment,
+        classes: set[str],
+        tag: str,
+        values: dict[str, str | None],
+    ) -> None:
         for name, attr_field in _ATTR_FIELDS.items():
             if name in classes and not getattr(owner, attr_field):
                 setattr(owner, attr_field, _short_date(values.get("title") or ""))
         if isinstance(owner, _Comment) and "op" in classes:
             owner.op = True
         if isinstance(owner, _Post) and tag == "a" and self._field() == "title":
-            owner.url = _SITE + (values.get("href") or "")
-        if self._field() == "body":
-            self._break(owner, tag)
-        text_field = next((f for c, f in _TEXT_FIELDS.items() if c in classes), None)
-        self._push(tag, field=text_field)
+            href = (values.get("href") or "").strip()
+            if href and not href.startswith("#"):
+                owner.url = urljoin(_SITE, href)
 
     @override
     def handle_endtag(self, tag: str) -> None:
@@ -542,7 +599,7 @@ def _via_feed(path: str, *, redlib_problem: str | None = None) -> str:
             if exc.response.status_code != 429:
                 raise
             if attempt == 0:
-                _sleep(_reset_seconds(exc.response))
+                _wait(_reset_seconds(exc.response))
             continue
         return render_feed(response.text, thread="/comments/" in route)
     limited = "Reddit's feed is rate-limited (about one page a minute)"
@@ -554,6 +611,16 @@ def _via_feed(path: str, *, redlib_problem: str | None = None) -> str:
             "without the limit."
         )
     raise web.WebError(msg)
+
+
+def _wait(seconds: float) -> None:
+    event = _CANCEL_EVENT.get()
+    if event is not None:
+        if event.wait(seconds):
+            msg = "cancelled while waiting for Reddit's feed"
+            raise web.WebError(msg)
+        return
+    _sleep(seconds)
 
 
 def _reset_seconds(response: httpx.Response) -> float:

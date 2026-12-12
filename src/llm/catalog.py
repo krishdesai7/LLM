@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 __all__: list[str] = ["cache_dir", "clear_cache", "list_models"]
 
 CACHE_TTL_SECONDS: Literal[86400] = 24 * 60 * 60
+NEGATIVE_CACHE_TTL_SECONDS: Literal[300] = 5 * 60
 
 
 def cache_dir() -> Path:
@@ -54,8 +56,7 @@ def list_models(
         return cached
 
     models: list[str] = _fetch(provider)
-    if models:
-        _write_cache(provider.name, models)
+    _write_cache(provider.name, models)
     return models
 
 
@@ -110,20 +111,34 @@ def _read_cache(provider_name: str, ttl: float) -> list[str] | None:
     path: Path = _cache_file(provider_name)
     try:
         age: float = time.time() - path.stat().st_mtime
-        if age > ttl:
-            return None
         data: Any = json.loads(s=path.read_text(encoding="utf-8"))
     except OSError, ValueError:
         return None
-    if isinstance(data, list) and all(isinstance(item, str) for item in data):
-        return data
-    return None
+    if not (isinstance(data, list) and all(isinstance(item, str) for item in data)):
+        return None
+    effective_ttl = ttl if data else min(ttl, NEGATIVE_CACHE_TTL_SECONDS)
+    if age > effective_ttl:
+        return None
+    return data
 
 
 def _write_cache(provider_name: str, models: list[str]) -> None:
     path: Path = _cache_file(provider_name)
+    tmp_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(data=json.dumps(obj=models), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(models, handle)
+            handle.flush()
+        tmp_path.replace(path)
     except OSError:
-        pass  # a cold cache is never fatal
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)  # a cold cache is never fatal
