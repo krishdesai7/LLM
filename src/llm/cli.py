@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from typing import TYPE_CHECKING, Annotated, NoReturn
 
 import typer
 from openai import OpenAIError
+from rich.markup import escape
 
 from . import catalog, depth, reddit, repl, tools, ui
 from . import web as webmod
@@ -14,8 +16,12 @@ from .chat import ChatSession
 from .registry import LLMError, Registry, config_path
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from openai import OpenAI
 
+    from . import evals
+    from .chat import Delta
     from .registry import ModelRef
 
 app = typer.Typer(
@@ -81,16 +87,18 @@ def chat(
     ] = False,
 ) -> None:
     """Start an interactive chat session."""
-    registry = Registry.load()
+    params = _params(temperature)
+    level = _parse_depth(depth_name)
+    registry = _load_registry()
     ref, client = _open(registry, model)
     session = ChatSession(
         ref=ref,
         client=client,
         system=system,
-        params=_params(temperature),
+        params=params,
         tools=tools.web_toolbox() if web else None,
     )
-    _set_depth(session, depth_name)
+    depth.apply(session, level)
     repl.run(registry, session, markdown=markdown, show_reasoning=not no_reasoning)
 
 
@@ -105,27 +113,27 @@ def ask(
     depth_name: DepthOpt = depth.DEFAULT,
 ) -> None:
     """One-shot prompt. Reads stdin when piped, so `cat x | llm ask` works."""
+    params = _params(temperature)
+    level = _parse_depth(depth_name)
     text = " ".join(prompt or []).strip()
     piped = "" if sys.stdin.isatty() else sys.stdin.read().strip()
     full = "\n\n".join(part for part in (text, piped) if part)
     if not full:
         raise typer.BadParameter("no prompt given")
 
-    registry = Registry.load()
+    registry = _load_registry()
     ref, client = _open(registry, model, interactive=False)
     session = ChatSession(
         ref=ref,
         client=client,
         system=system,
-        params=_params(temperature),
+        params=params,
         tools=tools.web_toolbox() if web else None,
     )
-    _set_depth(session, depth_name)
+    depth.apply(session, level)
     try:
         if markdown:
-            from rich.markdown import Markdown
-
-            ui.console.print(Markdown(session.send(full)))
+            _echo_markdown(session, full)
         else:
             _echo_stream(session, full)
     except (OpenAIError, LLMError) as exc:
@@ -139,8 +147,11 @@ def _parse_depth(name: str) -> depth.DepthName:
         raise typer.BadParameter(str(exc), param_hint="--depth") from exc
 
 
-def _set_depth(session: ChatSession, name: str) -> None:
-    depth.apply(session, _parse_depth(name))
+def _emit_activity(delta: Delta) -> None:
+    if delta.kind == "tool_call":
+        ui.stderr.print(f"[tool]tool[/tool] {escape(delta.text)}", highlight=False)
+    elif delta.kind == "notice":
+        ui.stderr.print(f"[warn]{escape(delta.text)}[/warn]", highlight=False)
 
 
 def _echo_stream(session: ChatSession, prompt: str) -> None:
@@ -150,17 +161,30 @@ def _echo_stream(session: ChatSession, prompt: str) -> None:
             ui.console.print(
                 delta.text, end="", soft_wrap=True, markup=False, highlight=False
             )
-        elif delta.kind == "tool_call":
-            ui.stderr.print(f"[tool]tool[/tool] {delta.text}", highlight=False)
-        elif delta.kind == "notice":
-            ui.stderr.print(f"[warn]{delta.text}[/warn]", highlight=False)
+        else:
+            _emit_activity(delta)
     ui.console.print()
+
+
+def _echo_markdown(session: ChatSession, prompt: str) -> None:
+    """Collect an answer, reporting tool use on stderr, then render markdown."""
+    from rich.markdown import Markdown
+
+    parts: list[str] = []
+    for delta in session.stream(prompt):
+        if delta.kind == "text":
+            parts.append(delta.text)
+        else:
+            _emit_activity(delta)
+    ui.console.print(Markdown("".join(parts)))
 
 
 @app.command()
 def gui(
     model: ModelOpt = None,
-    port: Annotated[int, typer.Option("--port", help="Port on 127.0.0.1.")] = 8765,
+    port: Annotated[
+        int, typer.Option("--port", min=1, max=65535, help="Port on 127.0.0.1.")
+    ] = 8765,
     no_open: Annotated[
         bool, typer.Option("--no-open", help="Print the link; don't open a browser.")
     ] = False,
@@ -168,8 +192,9 @@ def gui(
     """Chat in the browser: past chats, collapsible thinking, rendered markdown."""
     from .gui import launch
 
+    registry = _load_registry()
     try:
-        launch.serve(Registry.load(), model=model, port=port, open_browser=not no_open)
+        launch.serve(registry, model=model, port=port, open_browser=not no_open)
     except LLMError as exc:
         _die(exc)
 
@@ -184,7 +209,7 @@ def models(
     ] = False,
 ) -> None:
     """List the models each provider currently serves."""
-    registry = Registry.load()
+    registry = _load_registry()
     try:
         targets = (
             [registry.provider(provider)] if provider else registry.ready_providers()
@@ -193,7 +218,7 @@ def models(
         _die(exc)
 
     if not targets:
-        ui.console.print("[warn]No provider API keys found.[/warn] Try: llm providers")
+        ui.stderr.print("[warn]No provider API keys found.[/warn] Try: llm providers")
         raise typer.Exit(1)
 
     for target in targets:
@@ -202,19 +227,19 @@ def models(
         if not found:
             ui.console.print("  [meta]no model list available[/meta]")
         for model_id in found:
-            ui.console.print(f"  {model_id}")
+            ui.console.print(f"  {model_id}", markup=False, highlight=False)
 
 
 @app.command()
 def providers() -> None:
     """Show every provider, its env var, base URL, and whether the key is set."""
-    registry = Registry.load()
+    registry = _load_registry()
     ui.console.print(ui.providers_table(registry))
     if registry.aliases:
         ui.console.print("\n[bold]aliases[/bold]")
         for name, target in sorted(registry.aliases.items()):
-            ui.console.print(f"  [model]{name}[/model] → {target}")
-    ui.console.print(f"\n[meta]config: {config_path()}[/meta]")
+            ui.console.print(f"  [model]{escape(name)}[/model] → {escape(target)}")
+    ui.console.print(f"\n[meta]config: {escape(str(config_path()))}[/meta]")
 
 
 @app.command()
@@ -222,7 +247,7 @@ def resolve(
     spec: Annotated[str, typer.Argument(help="Model spec to resolve.")],
 ) -> None:
     """Explain how a model spec maps to a provider, key, and base URL."""
-    registry = Registry.load()
+    registry = _load_registry()
     try:
         ref = registry.resolve(spec)
     except LLMError as exc:
@@ -264,12 +289,13 @@ def fetch(
         int | None,
         typer.Option(
             "--chars",
+            min=1,
             help="Characters per part (default: as much as the model gets).",
             show_default=False,
         ),
     ] = None,
     offset: Annotated[
-        int, typer.Option("--offset", help="Character to start reading from.")
+        int, typer.Option("--offset", min=0, help="Character to start reading from.")
     ] = 0,
     find: Annotated[
         str | None,
@@ -283,8 +309,10 @@ def fetch(
         text = webmod.read(url)
         shown = (
             webmod.find_passages(text, find)
-            if find
-            else webmod.window(text, offset, chars or webmod.page_chars(url))
+            if find is not None
+            else webmod.window(
+                text, offset, webmod.page_chars(url) if chars is None else chars
+            )
         )
         ui.console.print(shown, highlight=False, markup=False)
     except webmod.WebError as exc:
@@ -339,21 +367,11 @@ def eval_(
     if offline and record:
         raise typer.BadParameter("--offline and --record don't mix")
     level = _parse_depth(depth_name)
-    mode: evals.Mode = "offline" if offline else "record" if record else "auto"
+    base_mode: evals.Mode = "offline" if offline else "record" if record else "auto"
     path = Path(suite).expanduser() if suite else evals.SUITE
-    try:
-        tasks = evals.load_suite(path)
-    except LLMError as exc:
-        _die(exc)
-    if only:
-        unknown = sorted(set(only) - {task.id for task in tasks})
-        if unknown:
-            known = ", ".join(task.id for task in tasks)
-            raise typer.BadParameter(
-                f"no task {', '.join(unknown)}; the suite has {known}"
-            )
-        tasks = [task for task in tasks if task.id in only]
-    registry = Registry.load()
+    tasks = _eval_tasks(path, only)
+    registry = _load_registry()
+    cassettes = evals.cassette_dir(path)
     done: list[evals.Run] = []
     for model in models:
         try:
@@ -363,29 +381,79 @@ def eval_(
         for task in tasks:
             for attempt in range(runs):
                 # Only the first run of a fresh recording records afresh.
-                fresh = mode == "record" and attempt == 0 and model == models[0]
-                ui.stderr.print(
-                    f"[meta]{ref.spec} · {task.id}"
-                    + (f" ({attempt + 1}/{runs})" if runs > 1 else "")
-                    + "…[/meta]"
+                fresh = base_mode == "record" and attempt == 0 and model == models[0]
+                attempt_mode: evals.Mode = (
+                    "record" if fresh else ("offline" if offline else "auto")
                 )
-                run = evals.run_task(
-                    task,
-                    ref,
-                    client,
-                    cassettes=evals.cassette_dir(path),
-                    mode="record" if fresh else ("offline" if offline else "auto"),
-                    depth=level,
-                    budget=budget,
-                    delegates=not no_delegate,
+                done.append(
+                    _run_eval_attempt(
+                        task,
+                        ref,
+                        client,
+                        cassettes=cassettes,
+                        mode=attempt_mode,
+                        level=level,
+                        budget=budget,
+                        delegates=not no_delegate,
+                        attempt=attempt,
+                        runs=runs,
+                    )
                 )
-                if run.error:
-                    ui.stderr.print(f"[warn]  {run.error}[/warn]")
-                done.append(run)
     detail, totals = evals.report(done)
     ui.console.print(detail)
     ui.console.print(totals)
     ui.console.print(f"[meta]saved {evals.save(done, path)}[/meta]")
+
+
+def _eval_tasks(path: Path, only: list[str] | None) -> list[evals.Task]:
+    from . import evals
+
+    try:
+        tasks = evals.load_suite(path)
+    except LLMError as exc:
+        _die(exc)
+    if not only:
+        return tasks
+    unknown = sorted(set(only) - {task.id for task in tasks})
+    if unknown:
+        known = ", ".join(task.id for task in tasks)
+        raise typer.BadParameter(f"no task {', '.join(unknown)}; the suite has {known}")
+    return [task for task in tasks if task.id in only]
+
+
+def _run_eval_attempt(
+    task: evals.Task,
+    ref: ModelRef,
+    client: OpenAI,
+    *,
+    cassettes: Path,
+    mode: evals.Mode,
+    level: depth.DepthName,
+    budget: int | None,
+    delegates: bool,
+    attempt: int,
+    runs: int,
+) -> evals.Run:
+    from . import evals
+
+    progress = f" ({attempt + 1}/{runs})" if runs > 1 else ""
+    ui.stderr.print(f"[meta]{escape(ref.spec)} · {escape(task.id)}{progress}…[/meta]")
+    try:
+        run = evals.run_task(
+            task,
+            ref,
+            client,
+            cassettes=cassettes,
+            mode=mode,
+            depth=level,
+            budget=budget,
+            delegates=delegates,
+        )
+    except (LLMError, OSError) as exc:
+        _die(exc)
+    if run.error:
+        ui.stderr.print(f"[warn]  {escape(run.error)}[/warn]")
+    return run
 
 
 @app.command()
@@ -409,6 +477,13 @@ def clear_cache() -> None:
 # -- helpers ----------------------------------------------------------------
 
 
+def _load_registry() -> Registry:
+    try:
+        return Registry.load()
+    except LLMError as exc:
+        _die(exc)
+
+
 def _open(
     registry: Registry, model: str | None, *, interactive: bool = True
 ) -> tuple[ModelRef, OpenAI]:
@@ -416,9 +491,9 @@ def _open(
     if not spec and interactive:
         spec = ui.pick_model(registry)
     if not spec:
-        ui.console.print(
+        ui.stderr.print(
             "[err]no model selected.[/err] Pass --model, or set default_model in "
-            f"{config_path()}"
+            f"{escape(str(config_path()))}"
         )
         raise typer.Exit(1)
     try:
@@ -428,11 +503,17 @@ def _open(
 
 
 def _params(temperature: float | None) -> dict[str, float]:
-    return {} if temperature is None else {"temperature": temperature}
+    if temperature is None:
+        return {}
+    if not math.isfinite(temperature):
+        raise typer.BadParameter(
+            "temperature must be a finite number", param_hint="--temperature"
+        )
+    return {"temperature": temperature}
 
 
 def _die(exc: Exception) -> NoReturn:
-    ui.console.print(f"[err]{exc}[/err]")
+    ui.stderr.print(f"[err]{escape(str(exc))}[/err]")
     raise typer.Exit(1) from exc
 
 

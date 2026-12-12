@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from contextlib import closing
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.styles import Style
 from rich.markdown import Markdown
+from rich.markup import escape
 
 from . import depth, tools, ui
 from .registry import LLMError
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
 
     from .chat import ChatSession, Delta
     from .registry import Registry
+    from .tools import ToolBox
 
 __all__ = ["history_file", "run"]
 
@@ -44,6 +47,7 @@ class _Loop:
     session: ChatSession
     markdown: bool
     show_reasoning: bool
+    web_tools: ToolBox | None = None
     running: bool = True
 
 
@@ -55,7 +59,7 @@ def run(
     show_reasoning: bool = True,
 ) -> None:
     """Read prompts until EOF, streaming each reply."""
-    loop = _Loop(registry, session, markdown, show_reasoning)
+    loop = _Loop(registry, session, markdown, show_reasoning, web_tools=session.tools)
     prompt = _prompt_session()
     _banner(loop)
 
@@ -88,7 +92,7 @@ def _turn(loop: _Loop, prompt: str) -> None:
     except KeyboardInterrupt:
         ui.console.print("\n[warn]interrupted[/warn]")
     except (OpenAIError, LLMError) as exc:
-        ui.console.print(f"[err]{type(exc).__name__}:[/err] {exc}")
+        ui.console.print(f"[err]{type(exc).__name__}:[/err] {escape(str(exc))}")
         return
     _footer(loop)
 
@@ -124,11 +128,15 @@ def _report(delta: Delta) -> None:
     """Show tool activity on its own line, out of band from the answer."""
     match delta.kind:
         case "tool_call":
-            ui.console.print(f"\n[tool]tool[/tool] {delta.text}", highlight=False)
+            ui.console.print(
+                f"\n[tool]tool[/tool] {escape(delta.text)}", highlight=False
+            )
         case "tool_result":
-            ui.console.print(f"[meta]  ↳ {delta.text}[/meta]\n", highlight=False)
+            ui.console.print(
+                f"[meta]  ↳ {escape(delta.text)}[/meta]\n", highlight=False
+            )
         case _:
-            ui.console.print(f"[warn]{delta.text}[/warn]")
+            ui.console.print(f"[warn]{escape(delta.text)}[/warn]")
 
 
 def _turn_buffered(loop: _Loop, prompt: str) -> None:
@@ -166,32 +174,43 @@ def _cmd_model(loop: _Loop, arg: str) -> None:
         return
     ref, client = loop.registry.open(spec)
     loop.session.switch(ref, client)
-    ui.console.print(f"[meta]switched to[/meta] [model]{ref.spec}[/model]")
+    ui.console.print(f"[meta]switched to[/meta] [model]{escape(ref.spec)}[/model]")
 
 
 def _cmd_system(loop: _Loop, arg: str) -> None:
-    if not arg.strip():
+    text = arg.strip()
+    if not text:
         current = loop.session.system or "(none)"
-        ui.console.print(f"[meta]system prompt:[/meta] {current}")
+        ui.console.print("[meta]system prompt:[/meta] ", end="")
+        ui.console.print(current, markup=False, highlight=False)
         return
-    loop.session.system = arg.strip()
+    loop.session.system = text
     ui.console.print("[meta]system prompt set[/meta]")
 
 
 def _cmd_clear(loop: _Loop, _arg: str) -> None:
     loop.session.clear()
+    if loop.web_tools is not None and loop.session.tools is None:
+        loop.web_tools.reset()
     ui.console.print("[meta]history cleared[/meta]")
 
 
 def _cmd_history(loop: _Loop, _arg: str) -> None:
     for message in loop.session.messages:
-        ui.console.print(f"[meta]{message.role}:[/meta] {message.content}")
+        if message.content:
+            ui.console.print(f"[meta]{message.role}:[/meta] ", end="")
+            ui.console.print(message.content, markup=False, highlight=False)
+        else:
+            ui.console.print(f"[meta]{message.role}:[/meta]")
+        for call in message.tool_calls:
+            ui.console.print("[tool]  tool[/tool] ", end="")
+            ui.console.print(call.summary(), markup=False, highlight=False)
 
 
 def _cmd_save(loop: _Loop, arg: str) -> None:
     path = Path(arg.strip() or "conversation.md").expanduser()
     path.write_text(loop.session.transcript(), encoding="utf-8")
-    ui.console.print(f"[meta]saved to[/meta] {path}")
+    ui.console.print(f"[meta]saved to[/meta] {escape(str(path))}")
 
 
 def _cmd_markdown(loop: _Loop, _arg: str) -> None:
@@ -201,12 +220,26 @@ def _cmd_markdown(loop: _Loop, _arg: str) -> None:
 
 
 def _cmd_temp(loop: _Loop, arg: str) -> None:
-    try:
-        loop.session.params["temperature"] = float(arg)
-    except ValueError:
-        ui.console.print("[warn]usage: /temp 0.7[/warn]")
+    raw = arg.strip()
+    if not raw:
+        current = loop.session.params.get("temperature")
+        shown = "(default)" if current is None else str(current)
+        ui.console.print(f"[meta]temperature:[/meta] {shown}")
         return
-    ui.console.print(f"[meta]temperature = {arg}[/meta]")
+    if raw.lower() in {"off", "none", "unset", "default"}:
+        loop.session.params.pop("temperature", None)
+        ui.console.print("[meta]temperature reset to default[/meta]")
+        return
+    try:
+        value = float(raw)
+    except ValueError:
+        ui.console.print("[warn]usage: /temp [0.7 | off][/warn]")
+        return
+    if not math.isfinite(value):
+        ui.console.print("[warn]temperature must be a finite number[/warn]")
+        return
+    loop.session.params["temperature"] = value
+    ui.console.print(f"[meta]temperature = {value}[/meta]")
 
 
 def _cmd_providers(loop: _Loop, _arg: str) -> None:
@@ -215,12 +248,19 @@ def _cmd_providers(loop: _Loop, _arg: str) -> None:
 
 def _cmd_web(loop: _Loop, _arg: str) -> None:
     """Toggle the web tools for this conversation."""
-    if loop.session.tools:
+    if loop.session.tools is not None:
+        loop.web_tools = loop.session.tools
         loop.session.tools = None
         ui.console.print("[meta]web access off[/meta]")
         return
-    loop.session.tools = tools.web_toolbox()
-    ui.console.print(f"[meta]web access on — {ui.search_status()}[/meta]")
+    loop.session.tools = loop.web_tools or tools.web_toolbox()
+    loop.web_tools = loop.session.tools
+    ui.console.print(f"[meta]{_web_on_status(loop.session)}[/meta]")
+
+
+def _web_on_status(session: ChatSession) -> str:
+    level = session.depth or depth.DEFAULT
+    return f"web access on ({level} depth) — {ui.search_status()}"
 
 
 def _cmd_depth(loop: _Loop, arg: str) -> None:
@@ -270,7 +310,7 @@ _HELP = """[bold]commands[/bold]
   [prompt]/web[/prompt]             toggle web search + page fetching
   [prompt]/depth[/prompt] [meta][level][/meta]  quick, normal or research depth
   [prompt]/markdown[/prompt]        toggle rendered markdown vs. live streaming
-  [prompt]/temp[/prompt] [meta]0.7[/meta]       set sampling temperature
+  [prompt]/temp[/prompt] [meta][N|off][/meta]    show, set or unset sampling temperature
   [prompt]/providers[/prompt]       which providers have keys
   [prompt]/exit[/prompt]            quit  ([meta]ctrl-d[/meta] also works)
 
@@ -281,9 +321,12 @@ def _run_command(loop: _Loop, line: str) -> None:
     name, _, arg = line[1:].partition(" ")
     handler = _COMMANDS.get(name.lower())
     if handler is None:
-        ui.console.print(f"[warn]unknown command /{name}[/warn] — try /help")
+        ui.console.print(f"[warn]unknown command /{escape(name)}[/warn] — try /help")
         return
-    handler(loop, arg)
+    try:
+        handler(loop, arg)
+    except (LLMError, OSError) as exc:
+        ui.console.print(f"[err]{escape(str(exc))}[/err]")
 
 
 # -- input ------------------------------------------------------------------
@@ -319,11 +362,12 @@ def _prompt_session() -> PromptSession[str]:
 def _banner(loop: _Loop) -> None:
     session = loop.session
     ui.console.print(
-        f"[model]{session.ref.spec}[/model] "
-        f"[meta]via {session.ref.provider.base_url}[/meta]"
+        f"[model]{escape(session.ref.spec)}[/model] "
+        f"[meta]via {escape(session.ref.provider.base_url)}[/meta]"
     )
     if session.system:
-        ui.console.print(f"[meta]system:[/meta] {session.system}")
+        ui.console.print("[meta]system:[/meta] ", end="")
+        ui.console.print(session.system, markup=False, highlight=False)
     if session.tools:
-        ui.console.print(f"[meta]web access on — {ui.search_status()}[/meta]")
+        ui.console.print(f"[meta]{_web_on_status(session)}[/meta]")
     ui.console.print("[meta]/help for commands · ctrl-d to quit[/meta]\n")

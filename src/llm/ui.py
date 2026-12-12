@@ -65,12 +65,10 @@ def pick_model(registry: Registry, *, refresh: bool = False) -> str | None:
         if isinstance(picked, str):
             return picked
 
-        model_id = _pick_from_provider(picked, refresh=refresh)
-        if model_id is _BACK:
+        spec = _pick_from_provider(picked, registry=registry, refresh=refresh)
+        if spec is _BACK:
             continue
-        if not isinstance(model_id, str):
-            return None
-        return model_id if "/" in model_id else f"{picked.name}/{model_id}"
+        return spec if isinstance(spec, str) else None
 
 
 def _pick_source(registry: Registry) -> str | Provider | Any | None:
@@ -107,7 +105,9 @@ def _pick_source(registry: Registry) -> str | Provider | Any | None:
     return _select("Model", choices)
 
 
-def _pick_from_provider(provider: Provider, *, refresh: bool) -> str | Any | None:
+def _pick_from_provider(
+    provider: Provider, *, registry: Registry, refresh: bool
+) -> str | Any | None:
     with console.status(f"Fetching models from {provider.title}…"):
         models = catalog.list_models(provider, refresh=refresh)
 
@@ -116,7 +116,14 @@ def _pick_from_provider(provider: Provider, *, refresh: bool) -> str | Any | Non
             f"[warn]{provider.title} did not return a model list.[/warn] "
             "Enter the id yourself:"
         )
-        return _ask_free_text()
+        entered = _ask_free_text(
+            f"Model id for {provider.name} (alias, 'provider/model', or bare id):"
+        )
+        if entered is None:
+            return None
+        if entered in registry.aliases or "/" in entered:
+            return entered
+        return f"{provider.name}/{entered}"
 
     choices: list[Any] = [
         questionary.Choice(title=model, value=model) for model in models
@@ -127,13 +134,17 @@ def _pick_from_provider(provider: Provider, *, refresh: bool) -> str | Any | Non
             questionary.Choice(title="back", value=_BACK),
         )
     )
-    return _select(f"{provider.title} model", choices, searchable=True)
+    selected = _select(f"{provider.title} model", choices, searchable=True)
+    if not isinstance(selected, str):
+        return selected
+    prefix = f"{provider.name}/"
+    return selected if selected.startswith(prefix) else f"{prefix}{selected}"
 
 
-def _ask_free_text() -> str | None:
-    answer = questionary.text(
-        "Model id (alias, 'provider/model', or a known id):", style=_STYLE
-    ).ask()
+def _ask_free_text(
+    prompt: str = "Model id (alias, 'provider/model', or a known id):",
+) -> str | None:
+    answer = questionary.text(prompt, style=_STYLE).ask()
     return answer.strip() if answer and answer.strip() else None
 
 
@@ -145,7 +156,9 @@ def _select(message: str, choices: list[Any], *, searchable: bool = False) -> An
     try:
         return questionary.select(message, choices=choices, **kwargs).ask()
     except TypeError:  # older questionary without the search-filter options
-        return questionary.select(message, choices=choices, style=_STYLE).ask()
+        return questionary.select(
+            message, choices=choices, style=_STYLE, use_shortcuts=False
+        ).ask()
 
 
 def search_status() -> str:

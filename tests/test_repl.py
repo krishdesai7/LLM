@@ -5,8 +5,11 @@ from typing import Any, cast
 
 import httpx
 import pytest
+from conftest import calls_of, text_chunk, tool_call_chunks
 
-from llm import repl
+from llm import depth, repl
+from llm.chat import Message, ToolCall
+from llm.tools import Tool, ToolBox, web_toolbox
 
 
 class _ScriptedPrompt:
@@ -155,7 +158,100 @@ def test_depth_with_web_off_says_when_it_applies(drive: Any, make_session: Any) 
 
 
 def test_depth_with_web_on_says_nothing_extra(drive: Any, make_session: Any) -> None:
-    from llm.tools import web_toolbox
-
     out = drive(["/depth quick"], make_session(tools=web_toolbox()))
     assert "applies when web is on" not in out
+
+
+def test_commands_catch_llm_and_os_errors_without_killing_repl(
+    drive: Any, make_session: Any, tmp_path: Path
+) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("not a dir", encoding="utf-8")
+    session = make_session()
+    out = drive(
+        ["/model nonexistent", f"/save {blocker / 'out.md'}", "hi"],
+        session,
+    )
+    assert "nonexistent" in out
+    assert "Hello, world" in out
+
+
+def test_system_history_and_banner_disable_markup_and_show_tool_calls(
+    drive: Any, make_session: Any
+) -> None:
+    ping = Tool(
+        name="ping",
+        description="ping",
+        parameters={"type": "object", "properties": {"tag": {"type": "string"}}},
+        run=lambda tag: f"result {tag}",
+    )
+    session = make_session(
+        rounds=[
+            tool_call_chunks("ping", '{"tag": "[Via Carota]"}'),
+            [text_chunk("Seen [1] and [/unknown]")],
+        ],
+        tools=ToolBox([ping]),
+        system="Cite [1] always.",
+    )
+    session.messages.append(
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=[ToolCall("c0", "fetch_url", '{"url": "https://a.com/[2]"}')],
+        )
+    )
+    out = drive(["hi", "/system", "/history"], session)
+    assert "Cite [1] always." in out
+    assert "[Via Carota]" in out
+    assert "Seen [1] and [/unknown]" in out
+    assert "https://a.com/[2]" in out
+
+
+def test_temp_shows_resets_and_rejects_non_finite(
+    drive: Any, make_session: Any
+) -> None:
+    session = make_session()
+    out = drive(
+        ["/temp", "/temp 0.4", "/temp", "/temp nan", "/temp inf", "/temp off", "/temp"],
+        session,
+    )
+    assert "temperature: (default)" in out
+    assert "temperature: 0.4" in out
+    assert "must be a finite number" in out
+    assert "temperature" not in session.params
+
+
+def test_web_toggle_preserves_toolbox_and_clear_resets_it(
+    drive: Any, make_session: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llm import web
+
+    monkeypatch.setattr(web, "read", lambda _url: "cached text")
+    box = web_toolbox()
+    assert box._pages is not None
+    assert box._pages.text("https://cached.example/") == "cached text"
+    box._memory.blocks["cached.example"] = [1]
+    session = make_session(tools=box)
+
+    drive(["hi", "/web", "hi", "/web", "hi"], session)
+    sent = calls_of(session)
+    assert "tools" in sent[0]
+    assert "tools" not in sent[1]
+    assert "tools" in sent[2]
+    assert session.tools is box
+    assert box._pages.has("https://cached.example/")
+    assert box._memory.blocks == {"cached.example": [1]}
+
+    drive(["/web", "/clear", "/web"], session)
+    assert session.tools is box
+    assert box._memory.blocks == {}
+    assert box._memory.seen == {}
+
+
+def test_banner_shows_active_depth_when_web_is_on(
+    drive: Any, make_session: Any
+) -> None:
+    session = make_session(tools=web_toolbox())
+    depth.apply(session, "research")
+    out = drive([], session)
+    assert "web access on (research depth)" in out

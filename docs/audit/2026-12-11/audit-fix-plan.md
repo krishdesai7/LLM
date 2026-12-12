@@ -109,7 +109,7 @@ Establish a green check baseline before touching application behavior.
 
 ## Phase 7: CLI, REPL & Picker (Lower Priority)
 
-- [ ] **Harden** `cli.py`**,** `repl.py`**, and** `ui.py`
+- [x] **Harden** `cli.py`**,** `repl.py`**, and** `ui.py`
     - Wrap `Registry.load()` with `_die` in all CLI commands; print `_die` errors to `stderr`; emit notices/tool calls to `stderr` under `ask --markdown`; validate `--port` (`1..65535`) and `fetch --chars` (`>= 1`).
     - Catch `LLMError`/`OSError` inside `repl._run_command`; use `markup=False` in `_cmd_history`/`_cmd_system` and display `tool_calls` in `/history`; validate finite `/temp` with show/unset support; preserve `Pages`/`_Memory` across `/web` toggle (or clarify); show depth in `_banner`.
     - Fix `ui.pick_model` free-text fallback prepending `picked.name/` onto aliases; keep `use_shortcuts=False` in `_select` fallback.
